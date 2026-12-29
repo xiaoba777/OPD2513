@@ -203,7 +203,14 @@ def main():
     ], label='legacy-display',
        bridge_c_path=(tree / 'build/native-legacy-display/c_ptrauth_bridges_legacy.c'))
 
-    objcopy = shutil.which('llvm-objcopy') or ('/opt/homebrew/opt/llvm/bin/llvm-objcopy' if Path('/opt/homebrew/opt/llvm/bin/llvm-objcopy').is_file() else '/opt/unixnu-linux/llvm/bin/llvm-objcopy')
+    objcopy = shutil.which('llvm-objcopy') or next(
+        (p for p in (
+            '/opt/homebrew/opt/llvm/bin/llvm-objcopy',
+            '/usr/local/opt/llvm/bin/llvm-objcopy',
+            '/opt/unixnu-linux/llvm/bin/llvm-objcopy',
+        ) if Path(p).is_file()),
+        'llvm-objcopy',
+    )
     recipe_path = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
     c_recipe_path = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
     rec = json.loads(recipe_path.read_text().strip().rstrip(','))

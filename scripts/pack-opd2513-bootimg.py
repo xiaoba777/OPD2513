@@ -65,6 +65,7 @@ def main():
     parser.add_argument('--board', type=Path, required=True, help='Board repository checkout')
     parser.add_argument('--fd', type=Path, help='Built SILICIUM_UEFI.fd (default: firmware.fd_path from core)')
     parser.add_argument('--payload', type=Path, help='Built payload.img (default: payload.paths from core)')
+    parser.add_argument('--target', choices=('DEBUG', 'RELEASE'), default='DEBUG', help='UEFI build target (default: DEBUG)')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
 
@@ -78,7 +79,8 @@ def main():
     ctx = Context(cli_parser().parse_args(['status', '-D', str(args.board.resolve()), '--json']))
     uefi = args.uefi.resolve()
     image_cfg, base, size, requires_header, toml_cfg = core_bootimg.settings(ctx, uefi)
-    fd_path = args.fd.resolve() if args.fd else core_firmware.fd_path(ctx, uefi, ctx.args.target)
+    target = args.target or ctx.args.target or 'DEBUG'
+    fd_path = args.fd.resolve() if args.fd else core_firmware.fd_path(ctx, uefi, target)
     fat_path = args.payload.resolve() if args.payload else core_payload.paths(ctx)[1]
     for p in (fd_path, fat_path):
         if not p.is_file():
@@ -126,7 +128,8 @@ def main():
         out.parent.mkdir(parents=True, exist_ok=True)
         cmd = [sys.executable, str(mkbootimg), '--kernel', str(kernel_path),
                '--ramdisk', str(empty_ramdisk), '-o', str(out)]
-        for key in core_bootimg.MKBOOTIMG_FLAGS:
+        flags = ('header_version', 'os_version', 'os_patch_level', 'cmdline') if header_version >= 3 else core_bootimg.MKBOOTIMG_FLAGS
+        for key in flags:
             if key in image_cfg:
                 cmd += [f'--{key}', str(image_cfg[key])]
         subprocess.run(cmd, check=True)

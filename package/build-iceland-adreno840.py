@@ -170,7 +170,14 @@ def main():
     objs_dir = out / 'objs'
     objs_dir.mkdir(parents=True, exist_ok=True)
 
-    objcopy = shutil.which('llvm-objcopy') or ('/opt/homebrew/opt/llvm/bin/llvm-objcopy' if Path('/opt/homebrew/opt/llvm/bin/llvm-objcopy').is_file() else '/opt/unixnu-linux/llvm/bin/llvm-objcopy')
+    objcopy = shutil.which('llvm-objcopy') or next(
+        (p for p in (
+            '/opt/homebrew/opt/llvm/bin/llvm-objcopy',
+            '/usr/local/opt/llvm/bin/llvm-objcopy',
+            '/opt/unixnu-linux/llvm/bin/llvm-objcopy',
+        ) if Path(p).is_file()),
+        'llvm-objcopy',
+    )
     recipe_path = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
     rec = json.loads(recipe_path.read_text().strip().rstrip(','))
 

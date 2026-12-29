@@ -4,11 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: GitHub-hosted Apple Silicon macOS runner label (macos-15 has Xcode 26.3 and faster queue; macos-26 has Xcode 26.6)
+        description: GitHub-hosted macOS runner label (Intel pools avoid ARM64 queue timeouts; macos-15-intel has Xcode 26.3; macos-26 has Xcode 26.6)
         required: true
         type: choice
-        default: macos-15
+        default: macos-15-intel
         options:
+          - macos-15-intel
+          - macos-26-intel
           - macos-15
           - macos-26
       xcode:
@@ -157,6 +159,25 @@ jobs:
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
           echo "Selected DEVELOPER_DIR=$XCODE_DEV"
           "$XCODE_DEV/usr/bin/xcodebuild" -version
+          if [ "${{ runner.arch }}" = "X64" ]; then
+            echo "=== X64 disk check ==="
+            df -h /
+            FREE_KB=$(df -Pk / | awk 'NR==2 {print $4}')
+            if [ "${FREE_KB:-0}" -lt 52428800 ]; then
+              SELECTED_APP="${XCODE_DEV%/Contents/Developer}"
+              sudo rm -rf /Library/Developer/CoreSimulator /Library/Developer/Xcode/DerivedData || true
+              for d in /Applications/Xcode*.app; do
+                [ -e "$d" ] || continue
+                if [ "$d" != "$SELECTED_APP" ] && [ "$d" != "/Applications/Xcode.app" ]; then
+                  echo "Removing unused $d"
+                  sudo rm -rf "$d" || true
+                fi
+              done
+              df -h /
+            else
+              echo "Sufficient free disk (${FREE_KB} KiB); skipping Xcode deletion"
+            fi
+          fi
           [ -f "$BOARD_DIR/board.toml" ] || { echo "::error::board.toml missing"; exit 1; }
           if [ "$PREFLIGHT_ONLY" != "true" ]; then
             python3 - <<'PY' || { echo "::error::UNIXNU_UNIQUE_CHIP_ID must be 1..16 non-zero hex digits"; exit 1; }
@@ -168,15 +189,89 @@ jobs:
           fi
 
       - name: Install host tools
+        env:
+          ENABLE_NM: ${{ inputs.enable_native_metal }}
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 glslang blacktop/tap/ipsw
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
-          fi
-          if [ -d "$(brew --prefix rustup)/bin" ]; then
-            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          if [ "${{ runner.arch }}" = "X64" ]; then
+            echo "X64 detected: using prebuilt conda-forge osx-64 binaries (Homebrew dropped Intel bottles)"
+            TOOLS_ROOT="$HOME/x64-tools"
+            TOOLS_BIN="$TOOLS_ROOT/bin"
+            CONDA_ENV="$TOOLS_ROOT/conda"
+            mkdir -p "$TOOLS_BIN" "$TOOLS_ROOT/tmp"
+            curl -fsSL --retry 5 "https://micro.mamba.pm/api/micromamba/osx-64/latest" | tar -xj -C "$TOOLS_ROOT/tmp" bin/micromamba
+            "$TOOLS_ROOT/tmp/bin/micromamba" create -y -p "$CONDA_ENV" -c conda-forge --override-channels \
+              clang=22 lld=22 llvm-tools=22 cmake ninja bison m4 pkg-config openssl zstd glslang dtc
+            for t in cmake ninja m4 pkg-config zstd glslang glslangValidator dtc fdtdump fdtget fdtput \
+                     llvm-objcopy llvm-ar llvm-lib llvm-rc llvm-nm llvm-strip llvm-readobj llvm-symbolizer \
+                     lld lld-link ld.lld wasm-ld; do
+              if [ -x "$CONDA_ENV/bin/$t" ]; then
+                ln -sf "$CONDA_ENV/bin/$t" "$TOOLS_BIN/$t"
+              fi
+            done
+            # Wrap conda bison so BISON_PKGDATADIR/M4 never leak into Apple's Xcode /usr/bin/bison during XNU builds.
+            printf '#!/bin/sh\nBISON_PKGDATADIR="%s/share/bison" M4="%s/bin/m4" exec "%s/bin/bison" "$@"\n' "$CONDA_ENV" "$CONDA_ENV" "$CONDA_ENV" > "$TOOLS_BIN/bison"
+            chmod 755 "$TOOLS_BIN/bison"
+            ln -sf "$CONDA_ENV/bin/pkg-config" "$TOOLS_BIN/pkgconf"
+            if [ ! -x "$TOOLS_BIN/glslangValidator" ] && [ -x "$TOOLS_BIN/glslang" ]; then
+              ln -sf "$TOOLS_BIN/glslang" "$TOOLS_BIN/glslangValidator"
+            fi
+            # Build tiny C utilities (mtools, unifdef) with Apple clang from Xcode
+            curl -fsSL --retry 5 "https://ftpmirror.gnu.org/gnu/mtools/mtools-4.0.48.tar.gz" -o "$TOOLS_ROOT/tmp/mtools.tgz"
+            tar -xzf "$TOOLS_ROOT/tmp/mtools.tgz" -C "$TOOLS_ROOT/tmp"
+            (cd "$TOOLS_ROOT/tmp/mtools-4.0.48" && ./configure --prefix="$TOOLS_ROOT/mtools" CFLAGS="-O2 -Wno-error" >/dev/null && make -j4 >/dev/null && make install >/dev/null)
+            for f in "$TOOLS_ROOT/mtools/bin/"*; do
+              [ -x "$f" ] && ln -sf "$f" "$TOOLS_BIN/$(basename "$f")"
+            done
+            curl -fsSL --retry 5 "https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz" -o "$TOOLS_ROOT/tmp/unifdef.tgz"
+            tar -xzf "$TOOLS_ROOT/tmp/unifdef.tgz" -C "$TOOLS_ROOT/tmp"
+            (cd "$TOOLS_ROOT/tmp/unifdef-2.12" && make -j4 CC=cc CFLAGS="-O2 -Wno-error" >/dev/null && install -m 755 unifdef "$TOOLS_BIN/unifdef")
+            # Official prebuilt ipsw x86_64 binary
+            curl -fsSL --retry 5 "https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz" -o "$TOOLS_ROOT/tmp/ipsw.tgz"
+            tar -xzf "$TOOLS_ROOT/tmp/ipsw.tgz" -C "$TOOLS_ROOT/tmp" ipsw
+            install -m 755 "$TOOLS_ROOT/tmp/ipsw" "$TOOLS_BIN/ipsw"
+            if [ "$ENABLE_NM" = "true" ]; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
+              echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            fi
+            echo "$TOOLS_BIN" >> "$GITHUB_PATH"
+            {
+              echo "PKG_CONFIG_PATH=$CONDA_ENV/lib/pkgconfig"
+              echo "OPENSSL_ROOT_DIR=$CONDA_ENV"
+            } >> "$GITHUB_ENV"
+            rm -rf "$TOOLS_ROOT/tmp"
+            # Populate /usr/local/opt/* paths queried by UniXNU/drivers.
+            # Do NOT symlink clang into /usr/local/opt/llvm/bin/ so XNU keeps compiling with Apple Clang.
+            sudo mkdir -p /usr/local/opt/llvm/bin /usr/local/opt/lld/bin /usr/local/opt/bison/bin
+            for f in "$CONDA_ENV/bin/llvm-"*; do
+              [ -x "$f" ] && sudo ln -sf "$f" "/usr/local/opt/llvm/bin/$(basename "$f")"
+            done
+            for t in lld lld-link ld.lld wasm-ld; do
+              [ -x "$CONDA_ENV/bin/$t" ] && sudo ln -sf "$CONDA_ENV/bin/$t" "/usr/local/opt/lld/bin/$t"
+            done
+            sudo ln -sf "$TOOLS_BIN/bison" /usr/local/opt/bison/bin/bison
+            if [ ! -e /usr/local/opt/openssl@3 ]; then
+              sudo ln -sfn "$CONDA_ENV" /usr/local/opt/openssl@3
+            fi
+            toolchain="$RUNNER_TEMP/uefi-toolchain"
+            mkdir -p "$toolchain"
+            for name in clang llvm-lib llvm-rc lld-link; do
+              test -x "$CONDA_ENV/bin/$name" || { echo "::error::Missing $CONDA_ENV/bin/$name"; exit 1; }
+              ln -sf "$CONDA_ENV/bin/$name" "$toolchain/$name"
+            done
+            echo "CLANG_BIN=$toolchain/" >> "$GITHUB_ENV"
+          else
+            brew install llvm lld mtools dtc cmake ninja pkgconf bison zstd openssl@3 glslang blacktop/tap/ipsw
+            if [ "$ENABLE_NM" = "true" ]; then
+              brew install rustup
+              if [ -d "$(brew --prefix rustup)/bin" ]; then
+                echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+              fi
+            fi
+            if ! command -v unifdef >/dev/null; then
+              brew install unifdef
+              echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+            fi
           fi
 
       - name: Report toolchain
@@ -187,9 +282,13 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
           clang --version | head -n 1
-          "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          if [ -n "${CLANG_BIN:-}" ] && [ -x "${CLANG_BIN}clang" ]; then
+            "${CLANG_BIN}clang" --version | head -n 1
+          elif command -v brew >/dev/null && [ -x "$(brew --prefix llvm)/bin/clang" ]; then
+            "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          fi
           python3 --version
-          for t in git make clang cmake ninja pkg-config bison unifdef ld.lld mformat mcopy dtc zstd ipsw gh jq; do
+          for t in git make clang cmake ninja pkg-config bison unifdef llvm-objcopy lld-link ld.lld mformat mcopy dtc zstd ipsw gh jq; do
             printf '%-12s %s\n' "$t" "$(command -v "$t" || echo MISSING)"
           done
           df -h "$WORKSPACE_ROOT"
@@ -488,7 +587,7 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/embedded-boot/boot-opd2513-embedded.img"
           python3 "$BOARD_DIR/scripts/pack-opd2513-bootimg.py" \
-            --core "$CORE_DIR" --uefi "$UEFI_DIR" --board "$BOARD_DIR" --output "$out"
+            --core "$CORE_DIR" --uefi "$UEFI_DIR" --board "$BOARD_DIR" --target DEBUG --output "$out"
           ls -lh "$RUNNER_TEMP/embedded-boot/"
 
       - name: Build userdata (optional CI fallback)

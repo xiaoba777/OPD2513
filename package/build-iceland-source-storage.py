@@ -173,7 +173,14 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         (pkg / 'IcelandSourceStorage.cpp', False, False),
     ]
 
-    objcopy = shutil.which('llvm-objcopy') or ('/opt/homebrew/opt/llvm/bin/llvm-objcopy' if Path('/opt/homebrew/opt/llvm/bin/llvm-objcopy').is_file() else '/opt/unixnu-linux/llvm/bin/llvm-objcopy')
+    objcopy = shutil.which('llvm-objcopy') or next(
+        (p for p in (
+            '/opt/homebrew/opt/llvm/bin/llvm-objcopy',
+            '/usr/local/opt/llvm/bin/llvm-objcopy',
+            '/opt/unixnu-linux/llvm/bin/llvm-objcopy',
+        ) if Path(p).is_file()),
+        'llvm-objcopy',
+    )
     objects = []
     for src, is_late, allow_warn in sources:
         out_o = out / (src.stem + '.o')
