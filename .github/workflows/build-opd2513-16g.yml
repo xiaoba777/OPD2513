@@ -163,7 +163,7 @@ jobs:
             echo "=== X64 disk check ==="
             df -h /
             FREE_KB=$(df -Pk / | awk 'NR==2 {print $4}')
-            if [ "${FREE_KB:-0}" -lt 52428800 ]; then
+            if [ "${FREE_KB:-0}" -lt 62914560 ]; then
               SELECTED_APP="${XCODE_DEV%/Contents/Developer}"
               sudo rm -rf /Library/Developer/CoreSimulator /Library/Developer/Xcode/DerivedData || true
               for d in /Applications/Xcode*.app; do
@@ -275,6 +275,8 @@ jobs:
           fi
 
       - name: Report toolchain
+        env:
+          ENABLE_NM: ${{ inputs.enable_native_metal }}
         run: |
           sw_vers
           uname -m
@@ -291,6 +293,12 @@ jobs:
           for t in git make clang cmake ninja pkg-config bison unifdef llvm-objcopy lld-link ld.lld mformat mcopy dtc zstd ipsw gh jq; do
             printf '%-12s %s\n' "$t" "$(command -v "$t" || echo MISSING)"
           done
+          if [ "$ENABLE_NM" = "true" ]; then
+            for t in rustup cargo rustc; do
+              printf '%-12s %s\n' "$t" "$(command -v "$t" || echo MISSING)"
+            done
+            glslangValidator --version | head -n 1 || true
+          fi
           df -h "$WORKSPACE_ROOT"
 
       - name: Clone UniXNU, UniXNU-sheng, and uefi-iceland (full 16 GB map)
@@ -335,24 +343,100 @@ jobs:
           echo "Using unmodified full-16GB uefi-iceland @ $UEFI_REF"
 
           if [ "$ENABLE_NM" = "true" ]; then
+            # Fetch only Adreno740 headers as a submodule without adding Adreno740/NativeMetal to [components] include
+            # (which would pull in SM8550 Sm8550Platform and collide with build-iceland-adreno840.py).
+            git -C "$CORE_DIR" submodule update --init -- drivers/Adreno740
+            test -f "$CORE_DIR/drivers/Adreno740/NativeAdrenoABI.h"
+
             git clone --no-tags --depth 1 --branch "$NM_REF" "https://github.com/${NM_REPO}.git" "$WORKSPACE_ROOT/NativeMetal"
             echo "NATIVE_METAL_DIR=$WORKSPACE_ROOT/NativeMetal" >> "$GITHUB_ENV"
             echo "UNIXNU_NATIVEMETAL_DIR=$WORKSPACE_ROOT/NativeMetal" >> "$GITHUB_ENV"
             rustup toolchain install 1.98.0 --profile minimal --component rust-src
+            rustc +1.98.0 --version
+
+            python3 - "$WORKSPACE_ROOT/NativeMetal" <<'PY'
+          import sys
+          from pathlib import Path
+          nm = Path(sys.argv[1])
+
+          emitter = nm / 'cpp/pm4-a740/src/emitter.cpp'
+          assert emitter.is_file(), f'Missing {emitter}'
+          lines = emitter.read_text(encoding='utf-8').splitlines(keepends=True)
+          out = []
+          i = 0
+          n = len(lines)
+          guarded = 0
+          while i < n:
+              if lines[i].strip() == 'try {':
+                  out.append('#if defined(__cpp_exceptions)\n')
+                  out.append(lines[i])
+                  out.append('#endif\n')
+                  guarded += 1
+                  i += 1
+              elif lines[i].strip().startswith('} catch ('):
+                  out.append('#if defined(__cpp_exceptions)\n')
+                  while i < n and lines[i].strip() != '}':
+                      out.append(lines[i])
+                      i += 1
+                  if i < n:
+                      out.append(lines[i])
+                      i += 1
+                  out.append('#endif\n')
+              else:
+                  out.append(lines[i])
+                  i += 1
+          assert guarded >= 2, f'Expected >=2 try blocks in emitter.cpp, got {guarded}'
+          emitter.write_text(''.join(out), encoding='utf-8')
+          print(f'Guarded {guarded} try blocks in emitter.cpp')
+
+          ir3 = nm / 'cpp/air-to-nir/src/ir3_pipeline.cpp'
+          assert ir3.is_file(), f'Missing {ir3}'
+          ir3_text = ir3.read_text(encoding='utf-8')
+          target = '    nir_lower_small_const_arrays(nir, 16);\n'
+          assert target in ir3_text, 'Missing nir_lower_small_const_arrays call in ir3_pipeline.cpp'
+          ir3_text = ir3_text.replace(
+              target,
+              '    // nir_lower_small_const_arrays is absent in upstream Mesa 85fda3b3; local arrays are lowered below.\n',
+              1,
+          )
+          uncommented = [ln for ln in ir3_text.splitlines() if 'nir_lower_small_const_arrays(' in ln and not ln.lstrip().startswith('//')]
+          assert not uncommented, f'Uncommented nir_lower_small_const_arrays remains: {uncommented}'
+          ir3.write_text(ir3_text, encoding='utf-8')
+          print('Disabled unavailable nir_lower_small_const_arrays call in ir3_pipeline.cpp')
+
+          mm = nm / 'objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm'
+          assert mm.is_file(), f'Missing {mm}'
+          mm_text = mm.read_text(encoding='utf-8')
+          old_ivar = '    BOOL _presented;\n    NSMutableArray<MTLDrawablePresentedHandler> *_handlers;\n}'
+          new_ivar = '    BOOL _presented;\n    NSMutableArray<MTLDrawablePresentedHandler> *_handlers;\n    NMV2Lock _lock;\n}'
+          assert mm_text.count(old_ivar) == 1, f'Expected 1 NMV2SyntheticDrawable ivar match, got {mm_text.count(old_ivar)}'
+          mm_text = mm_text.replace(old_ivar, new_ivar, 1)
+          sync_count = mm_text.count('    @synchronized(self) {')
+          assert sync_count >= 2, f'Expected >=2 @synchronized(self) blocks, got {sync_count}'
+          mm_text = mm_text.replace('    @synchronized(self) {', '    NMV2_LOCK(self) {')
+          bad_sync = [ln for ln in mm_text.splitlines() if '@synchronized(' in ln and not ln.lstrip().startswith('//')]
+          assert not bad_sync, f'Remaining non-comment @synchronized(: {bad_sync[:5]}'
+          mm.write_text(mm_text, encoding='utf-8')
+          print(f'Replaced {sync_count} NMV2SyntheticDrawable @synchronized(self) blocks with NMV2_LOCK(self)')
+          PY
+
             python3 - "$BOARD_DIR/board.toml" <<'PY'
           import sys
           from pathlib import Path
           p = Path(sys.argv[1])
           s = p.read_text(encoding='utf-8')
-          s = s.replace('gpu_addon = false', 'gpu_addon = true')
-          if '"Adreno740"' not in s:
-              s = s.replace('"AdrenoFirmware",\n', '"Adreno740",\n  "AdrenoFirmware",\n', 1)
-          if '"NativeMetal"' not in s:
-              s = s.replace('"AdrenoPM4",\n', '"AdrenoPM4",\n  "NativeMetal",\n', 1)
-          if '"gpu-addon=1"' not in s:
-              s = s.replace('  "opd2513-panic-reboot=1",\n', '  "opd2513-panic-reboot=1",\n  "gpu-addon=1",\n', 1)
+          s = s.replace('gpu_addon = false', 'gpu_addon = true', 1)
+          assert 'gpu_addon = true' in s, 'Failed to set gpu_addon = true in board.toml'
+          s = s.replace('size_mib = 200', 'size_mib = 256', 1)
+          assert 'size_mib = 256' in s, 'Failed to raise size_mib = 256 in board.toml'
+          anchor = '  "opd2513-panic-reboot=1",\n'
+          assert anchor in s, 'Missing opd2513-panic-reboot=1 anchor in board.toml'
+          gpu_args = ('iceland-gpu=11', 'gpu-metal=1', 'gpu-addon=1', 'gpu-bundle-system=1', 'fb-gpu=1')
+          insert = ''.join(f'  "{arg}",\n' for arg in gpu_args if f'"{arg}"' not in s)
+          if insert:
+              s = s.replace(anchor, insert + anchor, 1)
           p.write_text(s, encoding='utf-8')
-          print('Enabled NativeMetal gpu_addon in board.toml')
+          print('Enabled NativeMetal gpu_addon=true, size_mib=256, and Adreno 840 boot-args in board.toml')
           PY
           fi
 
@@ -408,6 +492,17 @@ jobs:
           ./unixnu defconfig iceland_macos_defconfig -D "$BOARD_DIR"
           ./unixnu fetch -D "$BOARD_DIR"
           ./unixnu release --check --no-deps -D "$BOARD_DIR"
+
+      - name: Stage Adreno740 ABI headers into build tree
+        if: ${{ !inputs.preflight_only && inputs.enable_native_metal }}
+        run: |
+          set -euo pipefail
+          TREE="$CORE_DIR/out/iceland/macos-27.3-26C5035r/iceland_macos/tree"
+          mkdir -p "$TREE/drivers"
+          rm -rf "$TREE/drivers/Adreno740"
+          cp -a "$CORE_DIR/drivers/Adreno740" "$TREE/drivers/Adreno740"
+          test -f "$TREE/drivers/Adreno740/NativeAdrenoABI.h"
+          echo "Staged real directory $TREE/drivers/Adreno740 (preserved across tree.assemble)"
 
       - name: Stage and SHA-256-verify owner OPD2513 firmware
         if: ${{ !inputs.preflight_only }}
@@ -634,6 +729,8 @@ jobs:
               payload.paths(ctx)[2],
               ctx.work / 'runtime/inputs.json',
               ctx.work / 'runtime/generated.json',
+              ctx.tree / 'build/native-metal-plugin-macos27/bundle-receipt.json',
+              ctx.tree / 'build/native-metal-plugin-macos27/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json',
           ]
           ud_img, ud_json = userdata.paths(ctx)[1], userdata.paths(ctx)[2]
           candidates.append(ud_json)
