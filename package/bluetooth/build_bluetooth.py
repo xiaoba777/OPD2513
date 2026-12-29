@@ -37,7 +37,9 @@ def build_bluetooth_objects(*, tree: Path, pkg: Path, out: Path, compile_cpp, re
             cmd.append(val)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare',
-            '-Wno-missing-designated-field-initializers', *inc_flags]
+            '-Wno-missing-designated-field-initializers', '-Wno-missing-field-initializers',
+            '-Wno-unused-but-set-variable', '-Wno-unknown-warning-option',
+            '-Wno-unused-variable', '-Wno-unused-function', *inc_flags]
     run(cmd, cwd=bsd_rec['directory'])
 
     probe_o = bt_out / 'IcelandBluetoothProbe.o'

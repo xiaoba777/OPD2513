@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 
@@ -116,7 +117,13 @@ def build_touch_objects(
             if not target_h.exists():
                 shutil.copyfile(h, target_h)
     macos_sdk_env = os.environ.get('ICELAND_MACOS_SDK')
-    macos_sdk = Path(macos_sdk_env) if macos_sdk_env else (Path.home() / 'droidvm-build/macos/toolchains/sdks/MacOSX26.1.sdk')
+    if macos_sdk_env:
+        macos_sdk = Path(macos_sdk_env)
+    else:
+        macos_sdk = Path(subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip())
+    tc_sdk_hdr = macos_sdk / 'usr/include/TargetConditionals.h'
+    if tc_sdk_hdr.is_file():
+        shutil.copyfile(tc_sdk_hdr, hid_inc / 'TargetConditionals.h')
     macos_sdk_kernel_hdr = macos_sdk / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
     gfx_hdr = macos_sdk_kernel_hdr / 'IOKit/graphics/IOGraphicsTypes.h'
     if gfx_hdr.is_file():
@@ -126,14 +133,13 @@ def build_touch_objects(
             shutil.copyfile(gfx_hdr, gfx_dst / 'IOGraphicsTypes.h')
 
     sdk_kernel_hdr = macos_sdk_kernel_hdr if macos_sdk_kernel_hdr.is_dir() else (tree / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A/Headers')
-    sdk_usr_hdr = tree / '.cache/fakeroot/usr/include'
     hid_cflags = (
         '-DNATIVE_HID_SOURCE_API=1',
         '-I', str(hid_inc),
         '-I', str(touch_dir),
         '-idirafter', str(sdk_kernel_hdr),
-        '-idirafter', str(sdk_usr_hdr),
         '-Wno-deprecated-enum-enum-conversion',
+        '-Wno-unknown-warning-option',
     )
     hid_obj = touch_out / 'NativeHidInput.o'
     # Preserve the filename for __GLOBAL__sub_I_NativeHidInput.cpp.

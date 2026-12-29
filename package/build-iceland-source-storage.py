@@ -153,7 +153,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         '-I', str(ramblock_cpp.parent),
         '-I', str(tree / '.cache/xnu-work/osfmk'),
     ]
-    flags = ['-include', str(osx_hdr), '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global']
+    flags = ['-include', str(osx_hdr), '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-variable', '-Wno-unknown-warning-option']
     for env_key, def_name in (
         ('UNIXNU_ROOT_OS_UUID', 'ICELAND_OS_VOLUME_UUID'),
         ('UNIXNU_ROOT_OS_SHA256', 'ICELAND_OS_IMAGE_SHA256'),
@@ -173,7 +173,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         (pkg / 'IcelandSourceStorage.cpp', False, False),
     ]
 
-    objcopy = shutil.which('llvm-objcopy') or '/opt/unixnu-linux/llvm/bin/llvm-objcopy'
+    objcopy = shutil.which('llvm-objcopy') or ('/opt/homebrew/opt/llvm/bin/llvm-objcopy' if Path('/opt/homebrew/opt/llvm/bin/llvm-objcopy').is_file() else '/opt/unixnu-linux/llvm/bin/llvm-objcopy')
     objects = []
     for src, is_late, allow_warn in sources:
         out_o = out / (src.stem + '.o')

@@ -1,5 +1,5 @@
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 72d3561..49f12df 100644
+index 7244f57..b5e7f48 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -722,6 +722,9 @@ arm_init_cpu(
@@ -13,10 +13,10 @@ index 72d3561..49f12df 100644
  #if HAS_ARM_FEAT_SME
  	if (enable_sme) {
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
-index 944407c..0eccecb 100644
+index 496afd9..33467c9 100644
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
-@@ -235,6 +235,48 @@ const struct page_table_level_info pmap_table_level_info_4k[] =
+@@ -240,6 +240,48 @@ const struct page_table_level_info pmap_table_level_info_4k[] =
  	}
  };
  
@@ -65,7 +65,7 @@ index 944407c..0eccecb 100644
  const struct page_table_level_info pmap_table_level_info_4k_stage2[] =
  {
  	[0] = { /* Unused */
-@@ -280,8 +322,13 @@ const struct page_table_level_info pmap_table_level_info_4k_stage2[] =
+@@ -285,8 +327,13 @@ const struct page_table_level_info pmap_table_level_info_4k_stage2[] =
  };
  
  const struct page_table_attr pmap_pt_attr_4k = {
@@ -79,7 +79,7 @@ index 944407c..0eccecb 100644
  #if __ARM_MIXED_PAGE_SIZE__
  	.pta_commpage_level = PMAP_TT_L2_LEVEL,
  #else /* __ARM_MIXED_PAGE_SIZE__ */
-@@ -305,9 +352,33 @@ const struct page_table_attr pmap_pt_attr_4k = {
+@@ -310,9 +357,33 @@ const struct page_table_attr pmap_pt_attr_4k = {
  	.pta_page_size  = 4096,
  	.pta_pagezero_size = 4096,
  	.pta_page_shift = 12,
@@ -113,7 +113,7 @@ index 944407c..0eccecb 100644
  const struct page_table_attr pmap_pt_attr_16k = {
  	.pta_level_info = pmap_table_level_info_16k,
  	.pta_root_level = PMAP_TT_L1_LEVEL,
-@@ -2283,7 +2354,11 @@ pmap_bootstrap(
+@@ -2319,7 +2390,11 @@ pmap_bootstrap(
  	 *	Initialize the kernel pmap.
  	 */
  #if ARM_PARAMETERIZED_PMAP
@@ -123,9 +123,9 @@ index 944407c..0eccecb 100644
  	kernel_pmap->pmap_pt_attr = native_pt_attr;
 +#endif
  #endif /* ARM_PARAMETERIZED_PMAP */
- #if HAS_APPLE_PAC
- 	kernel_pmap->disable_jop = 0;
-@@ -8066,6 +8141,10 @@ pmap_switch_user_ttb(pmap_t pmap, pmap_cpu_data_t *cpu_data_ptr)
+ #if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
+ 	kernel_pmap->pmap_pt_attr = &bcm2837_16k_kernel_pt_attr;
+@@ -8105,6 +8180,10 @@ pmap_switch_user_ttb(pmap_t pmap, pmap_cpu_data_t *cpu_data_ptr)
  	if ((pmap != kernel_pmap) && (pmap_get_pt_attr(pmap)->pta_tcr_value != get_tcr())) {
  		set_tcr(pmap_get_pt_attr(pmap)->pta_tcr_value);
  	}
@@ -136,7 +136,7 @@ index 944407c..0eccecb 100644
  #endif /* __ARM_MIXED_PAGE_SIZE__ */
  
  
-@@ -13081,7 +13160,7 @@ pmap_user_va_bits(pmap_t pmap __unused)
+@@ -13120,7 +13199,7 @@ pmap_user_va_bits(pmap_t pmap __unused)
  	uint64_t tcr_value = pmap_get_pt_attr(pmap)->pta_tcr_value;
  	return 64 - ((tcr_value >> TCR_T0SZ_SHIFT) & TCR_TSZ_MASK);
  #else
@@ -146,7 +146,7 @@ index 944407c..0eccecb 100644
  }
  
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index c0f7f28..434faa0 100644
+index 2c7fc1c..67addb4 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
 @@ -125,7 +125,7 @@ SECURITY_READ_ONLY_LATE(vm_offset_t) vm_kernelcache_top;
@@ -158,7 +158,7 @@ index c0f7f28..434faa0 100644
  SECURITY_READ_ONLY_LATE(unsigned long) gT1Sz = T1SZ_BOOT;
  
  /* 23543331 - step 1 of kext / kernel __TEXT and __DATA colocation is to move
-@@ -2550,6 +2550,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2563,6 +2563,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  #endif
  
  	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
@@ -186,10 +186,10 @@ index 51fdc9d..09fe17f 100644
   * Bit 55 of the VA is used to select which TTBR to use during a translation table walk.
   */
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 31c4cc5..ad6937a 100644
+index e61c4f5..3b7cb7f 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -1674,7 +1674,7 @@ user_fault_matches_pac_error_code(vm_offset_t fault_addr, uint64_t pc, bool data
+@@ -1747,7 +1747,7 @@ user_fault_matches_pac_error_code(vm_offset_t fault_addr, uint64_t pc, bool data
  		 * EnhancedPAC2 CPUs don't encode error codes at fixed positions, so
  		 * treat all non-canonical address bits like potential poison bits.
  		 */
@@ -212,7 +212,7 @@ index 2adbe8b..dc775f8 100644
  #else /* XNU_KERNEL_PRIVATE */
  
 diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
-index 5a5574e..8858702 100644
+index 015fe98..74a5c7e 100644
 --- a/pexpert/pexpert/arm64/BCM2837.h
 +++ b/pexpert/pexpert/arm64/BCM2837.h
 @@ -16,7 +16,13 @@

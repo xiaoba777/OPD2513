@@ -182,7 +182,28 @@ def main():
     out = tree / 'build/native-legacy-display'
     out.mkdir(parents=True, exist_ok=True)
 
-    objcopy = shutil.which('llvm-objcopy') or '/opt/unixnu-linux/llvm/bin/llvm-objcopy'
+    # Unify C-kit callback ptrauth schemas with C++ callers before compiling any
+    # touch/audio/video/SMMU C or C++ objects (external C kits default to C's
+    # discriminator-0 function pointers while C++ stores type-hash signatures).
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from c_ptrauth_abi import annotate_c_abi_headers
+    ws_root = pkg.parents[2]
+    annotate_c_abi_headers([
+        tree / 'kits/ArmSmmu4K',
+        device.parent / 'UniXNU/kits/ArmSmmu4K',
+        ws_root / 'checkouts/UniXNU-sheng/package',
+        ws_root / 'checkouts/UniXNU/drivers/QcomGeniSpi',
+        ws_root / 'checkouts/UniXNU-sheng/drivers/QcomIris/include',
+        ws_root / 'checkouts/UniXNU-sheng/drivers/QcomIris/src',
+        ws_root / 'checkouts/UniXNU-sheng/drivers/QcomIris/shim',
+        ws_root / 'checkouts/UniXNU-sheng/drivers/QcomIris/kernel',
+        pkg, pkg / 'common', pkg / 'touch', pkg / 'audio', pkg / 'video',
+        pkg / 'power', pkg / 'dp', pkg / 'camera', pkg / 'usb', pkg / 'wifi',
+        pkg / 'bluetooth', pkg / 'acm',
+    ], label='legacy-display',
+       bridge_c_path=(tree / 'build/native-legacy-display/c_ptrauth_bridges_legacy.c'))
+
+    objcopy = shutil.which('llvm-objcopy') or ('/opt/homebrew/opt/llvm/bin/llvm-objcopy' if Path('/opt/homebrew/opt/llvm/bin/llvm-objcopy').is_file() else '/opt/unixnu-linux/llvm/bin/llvm-objcopy')
     recipe_path = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
     c_recipe_path = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
     rec = json.loads(recipe_path.read_text().strip().rstrip(','))
@@ -223,7 +244,8 @@ def main():
                 cmd.append(val)
             i += 1
         cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
-                '-Wno-missing-designated-field-initializers',
+                '-Wno-missing-field-initializers', '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-variable',
+                '-Wno-unused-variable', '-Wno-unused-function', '-Wno-unused-const-variable', '-Wno-unknown-warning-option',
                 '-I', str(tree / '.cache/xnu-work/osfmk'), *extra]
         run(cmd, cwd=c_rec['directory'])
 
@@ -246,8 +268,9 @@ def main():
                 cmd.append(val)
             i += 1
         cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
+                '-Wno-missing-field-initializers', '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-variable',
+                '-Wno-unused-variable', '-Wno-unused-function', '-Wno-unused-const-variable', '-Wno-unknown-warning-option',
                 '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
-                '-Wno-missing-designated-field-initializers',
                 '-I', str(tree / '.cache/xnu-work/osfmk'), *extra]
         run(cmd, cwd=rec['directory'])
 
@@ -326,21 +349,18 @@ public:
  bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
   auto self=reinterpret_cast<unsigned char *>(this);
   auto bytes=reinterpret_cast<const unsigned char *>(request);
-  const void *current=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr,*prevTarget=nullptr;
-  memcpy(&current,self+{D['current']},8);memcpy(&tail,self+{D['tail']},8);
-  if(!request || current)return false;
+  const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr;
+  memcpy(&current,self+{D['current']},8);memcpy(&head,self+{D['head']},8);memcpy(&tail,self+{D['tail']},8);
+  if(!request || current || head!=request)return false;
   memcpy(&next,bytes+{R['next']},8);memcpy(&previous,bytes+{R['prev']},8);
-  if(!previous)return false;
-  memcpy(&prevTarget,previous,8);
-  if(prevTarget!=request)return false;
+  if(previous!=self+{D['head']})return false;
   if(next) {{
-   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{R['prev']},&previous,8);
-  }} else {{
-   if(tail!=bytes+{R['next']})return false;
-   memcpy(self+{D['tail']},&previous,8);
-  }}
-  memcpy(const_cast<void *>(previous),&next,8);
+   const void *link=self+{D['head']};
+   memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{R['prev']},&link,8);
+  }} else if(tail!=bytes+{R['next']})return false;
   memcpy(self+{D['current']},&request,8);
+  if(next) {{memcpy(self+{D['head']},&next,8);}}
+  else {{const void *empty=nullptr,*emptyTail=self+{D['head']};memcpy(self+{D['head']},&empty,8);memcpy(self+{D['tail']},&emptyTail,8);}}
   return true;
  }}
  void free() override;
@@ -623,6 +643,11 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
     soft_gpu_obj = out / 'NativeSoftGpu.o'
     compile_cpp(soft_gpu_src, soft_gpu_obj)
 
+    # 6b-link. Static-link definitions for optional weak_import hooks (ArmCpu / AKS)
+    link_stubs_src = pkg / 'link-stubs.cpp'
+    link_stubs_obj = out / 'link-stubs.o'
+    compile_cpp(link_stubs_src, link_stubs_obj)
+
     # 6c. OPD2513 NT36536 SPI Touch + IOHIDDevice (26C5035r)
     sys.path.insert(0, str(pkg / 'touch'))
     from build_touch import build_touch_objects
@@ -708,13 +733,20 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
     # 7. Archive into libNativeLegacyDisplay.late.a + emit build-report.json
     archive = out / 'libNativeLegacyDisplay.late.a'
     archive.unlink(missing_ok=True)
+    cb_bridge_obj = None
+    cb_bridge_src = out / 'c_ptrauth_bridges_legacy.c'
+    if cb_bridge_src.is_file() and cb_bridge_src.stat().st_size:
+        cb_bridge_obj = out / 'c_ptrauth_bridges_legacy.o'
+        sheng_pkg_inc = ws_root / 'checkouts/UniXNU-sheng/package'
+        compile_c(cb_bridge_src, cb_bridge_obj, ('-I', str(sheng_pkg_inc)))
     archive_objs = [
         disp_late, out / 'original-bindings.o', out / 'original-addresses.o',
         out / 'IcelandLegacyDisplayProbe.o', out / 'IcelandDpuDirect.o', out / 'LegacyDisplaySupport27.o', gop_late,
         out / 'KeyStoreProbe.o', aks_late,
         aes_late, out / 'aes-bindings.o', out / 'aes-addresses.o', out / 'SoftwareAesProbe.o',
         eth_late, eth_out / 'eth-bindings.o', eth_out / 'eth-addresses.o',
-        soft_gpu_obj,
+        soft_gpu_obj, link_stubs_obj,
+        *([cb_bridge_obj] if cb_bridge_obj else []),
         *touch_objs,
         *usb_objs,
         *audio_objs,
@@ -735,7 +767,7 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
         gop_dir / 'NativeScanReturn.h', gop_dir / 'NativeSnapshotPin.h', gop_dir / 'NativeTimedPresent.h',
         probe_src, abi_path, pkg / 'KeyStoreProbe.cpp', aks_src,
         aes_src, aes_dir / 'OriginalAESABI.h', pkg / 'SoftwareAesProbe.cpp', aes_abi_path,
-        eth_src, eth_abi_path, soft_gpu_src,
+        eth_src, eth_abi_path, soft_gpu_src, link_stubs_src,
     ]
 
     def rel(p: Path) -> str:

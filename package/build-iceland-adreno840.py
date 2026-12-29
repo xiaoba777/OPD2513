@@ -13,7 +13,11 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from c_ptrauth_abi import annotate_c_abi_headers
 
 DEVICE_DEFAULT = Path(__file__).resolve().parents[1]
 
@@ -157,11 +161,16 @@ def main():
     default_fw_dir = device.parents[1] / 'inputs/gpu-fw'
     fw_dir = Path(os.environ.get('ICELAND_GPU_FW_DIR', str(default_fw_dir)))
 
+    # Unify C-kit callback ptrauth schemas with C++ callers before compiling anything.
     out = tree / 'build/adreno740'
+    bridge_c_src = out / 'c_ptrauth_bridges_adreno.c'
+    annotate_c_abi_headers([smmu_dir, fw_kit_dir, pm4_dir, a840_dir], label='adreno840',
+                           bridge_c_path=bridge_c_src)
+
     objs_dir = out / 'objs'
     objs_dir.mkdir(parents=True, exist_ok=True)
 
-    objcopy = shutil.which('llvm-objcopy') or '/opt/unixnu-linux/llvm/bin/llvm-objcopy'
+    objcopy = shutil.which('llvm-objcopy') or ('/opt/homebrew/opt/llvm/bin/llvm-objcopy' if Path('/opt/homebrew/opt/llvm/bin/llvm-objcopy').is_file() else '/opt/unixnu-linux/llvm/bin/llvm-objcopy')
     recipe_path = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
     rec = json.loads(recipe_path.read_text().strip().rstrip(','))
 
@@ -201,9 +210,10 @@ def main():
             elif not val.startswith('-W'):
                 cmd.append(val)
             i += 1
-        cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
+        cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-missing-field-initializers', '-Wno-unnecessary-virtual-specifier',
                 '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
-                '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global', '-Wno-overloaded-virtual',
+                '-Wno-missing-designated-field-initializers', '-Wno-unused-variable', '-Wno-unused-function', '-Wno-unused-const-variable',
+                '-Wno-unused-but-set-variable', '-Wno-unknown-warning-option', '-Wno-overloaded-virtual',
                 *common_includes, *extra]
         run(cmd, cwd=rec['directory'])
 
@@ -230,7 +240,8 @@ def main():
                 cmd.append(val)
             i += 1
         cmd += ['-std=gnu11', '-ffreestanding', '-fno-builtin', '-Wall', '-Wextra', '-Werror',
-                '-Wno-unused-parameter', '-Wno-unused-command-line-argument', *common_includes, *extra]
+                '-Wno-unused-parameter', '-Wno-missing-field-initializers', '-Wno-unused-variable', '-Wno-unused-function',
+                '-Wno-unknown-warning-option', '-Wno-unused-command-line-argument', *common_includes, *extra]
         run(cmd, cwd=rec['directory'])
 
     def assemble(src_s: Path, dst_o: Path):
@@ -283,6 +294,10 @@ def main():
         dst = objs_dir / (src.stem + '.o')
         compile_c(src, dst)
         objects.append(dst)
+    if bridge_c_src.is_file() and bridge_c_src.stat().st_size:
+        bridge_obj = objs_dir / 'c_ptrauth_bridges_adreno.o'
+        compile_c(bridge_c_src, bridge_obj, ('-I', str(fw_kit_dir)))
+        objects.append(bridge_obj)
 
     # 3. Compile upstream UniXNU Adreno740 runtime + A8XX overrides + IcelandGpuPower
     cpp_sources = [

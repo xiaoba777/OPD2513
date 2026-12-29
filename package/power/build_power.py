@@ -84,7 +84,9 @@ def build_power_objects(
             cmd.append(val)
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare',
-            '-Wno-missing-designated-field-initializers', *inc_flags]
+            '-Wno-missing-designated-field-initializers', '-Wno-missing-field-initializers',
+            '-Wno-unused-but-set-variable', '-Wno-unknown-warning-option',
+            '-Wno-unused-variable', '-Wno-unused-function', *inc_flags]
     run(cmd, cwd=bsd_rec['directory'])
 
     objs = [plat_o, cpufreq_o, batt_late, btn_o, wcn_o, bl_late, svooc_o, sleep_o, bootb_o, syscfg_late, thermal_late]

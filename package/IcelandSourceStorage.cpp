@@ -209,6 +209,13 @@ const OSMetaClass *native_source_storage_parent(void)
     return g_storage_parent;
 }
 
+/* The UniXNU Adreno740 kit (NativeAdrenoPublish runCore) calls the sheng AMP scheduler's
+ * GPU-client note hook. iceland has no AMP scheduler patch, so provide the no-op it links
+ * against (a scheduling hint only; the thread keeps its normal priority). */
+void sheng_sched_note_gpu_client_thread(void)
+{
+}
+
 /* --- Verified Root / SystemOS / App authorization hooks expected by XNU patches --- */
 int native_verified_block_root_authorized(dev_t device)
 {
@@ -326,6 +333,23 @@ int native_ufs_store_read(uint64_t block, uint32_t count, void *dst)
     int r = opd_ufs_unixnu_read(g_data_store_rel_lba + block, count, dst);
     iceland_ufs_io_unlock();
     return r == 0 ? 1 : 0;
+}
+
+/* Batched run reader (weak_import in NativeRamBlock.cpp StoreOps::readv). The iceland UFS store
+ * serializes window I/O under iceland_ufs_io_lock, so iterate runs through native_ufs_store_read.
+ * Layout matches ShengUfs NativeUfsStoreRun and NativeRamBlock's struct of the same name. */
+struct IcelandUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+int native_ufs_store_readv(const IcelandUfsStoreRun *runs, uint32_t count)
+{
+    if (!runs || count == 0 || count > 16) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!native_ufs_store_read(runs[i].rel, runs[i].blocks, runs[i].dst)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 int native_ufs_store_write(uint64_t block, uint32_t count, const void *src)
@@ -588,9 +612,9 @@ bool NativeUfs::start(IOService *provider)
     IOService *ram = iceland_create_ram_block(this);
     IOLog("IcelandUfs: published NativeRamBlock -> %p\n", ram);
 
-    /* Plan A: Expose remaining unused unixnu tail (> 128 GiB PersistOverlay + 64 MiB guard) as a
-     * native 4K read-write persistent UFS disk ("Extra", ~155.6 GiB) without touching existing Data. */
-    constexpr uint64_t kDataOverlayReserve = 33555457ULL + 16384ULL; // 128 GiB PersistOverlay + 64 MiB guard
+    /* Plan A: Expose remaining unused unixnu tail (> 200 GiB PersistOverlay + 64 MiB guard) as a
+     * native 4K read-write persistent UFS disk ("Extra") without touching existing Data. */
+    constexpr uint64_t kDataOverlayReserve = 52428801ULL + 16384ULL; // 200 GiB PersistOverlay + 64 MiB guard
     const uint64_t extra_rel_lba = (g_data_store_rel_lba + kDataOverlayReserve + 255ULL) & ~255ULL;
     if (g_unixnu_total_sectors > extra_rel_lba + 262144ULL) {
         const uint64_t extra_sectors = (g_unixnu_total_sectors - extra_rel_lba) & ~255ULL;

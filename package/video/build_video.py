@@ -66,6 +66,7 @@ def build_video_objects(
     c_flags = (
         '-I', str(video_dir),
         '-I', str(iris_inc),
+        '-I', str(iris_src),
         '-I', str(iris_kern),
         '-I', str(iris_shim),
         '-I', str(iris_linux),
@@ -100,6 +101,7 @@ def build_video_objects(
     cpp_flags = (
         '-I', str(video_dir),
         '-I', str(iris_inc),
+        '-I', str(iris_src),
         '-I', str(iris_kern),
         '-I', str(iris_shim),
         '-I', str(iris_linux),

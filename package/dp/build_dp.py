@@ -42,6 +42,8 @@ def build_dp_objects(*, tree: Path, pkg: Path, out: Path, require, run):
         '-Wno-sign-compare',
         '-Wno-implicit-fallthrough',
         '-Wno-missing-designated-field-initializers',
+        '-Wno-missing-field-initializers',
+        '-Wno-unknown-warning-option',
         '-I', str(dp_dir),
     ]
     run(cmd, cwd=bsd_rec['directory'])
