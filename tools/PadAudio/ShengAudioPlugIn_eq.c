@@ -32,7 +32,8 @@ enum {kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kOutStream = 3, kInStream
 #define kModelUID "ShengAudioModel"
 static const Float64 kRate = SHENG_AUDIO_RATE;
 // The time stamp period. It must exceed the safety offset plus an IO cycle, or the audio server never runs IO (i543: 8192, no writes).
-static const UInt32 kZeroPeriod = SHENG_AUDIO_RING_FRAMES;
+// Use 20480 frames (not the full 65536 ring) to avoid 19.2 MHz vs 24 MHz clock-rate first-wrap drift exceeding SafetyOffset (15360).
+static const UInt32 kZeroPeriod = 20480u;
 // The time stamps start at the frame IO started on, as in Apple's sample driver, not on a grid from boot: the audio server took the first
 // stamp, up to a period old, for the start, and wrote that much late (least write-ahead -734 frames with a 16384 period, i539; about
 // -9700 with 65536, i540 to i542). Sample times stay those of the shared timeline. Playback is smooth this way (i544); i545 went back to

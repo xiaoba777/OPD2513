@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Adapted from yzddmr6/onepluspad-2pro-macos for OnePlus Pad 3 Pro (OPD2513). -->
+<!-- Native on-screen keyboard; org.unixnu.osk decides when it is up. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.unixnu.touchkeyboard</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Library/Input Methods/OpdTouchKeyboard.app/Contents/MacOS/OpdTouchKeyboard</string>
+  </array>
+  <key>LimitLoadToSessionType</key>
+  <array>
+    <string>LoginWindow</string>
+    <string>Aqua</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>

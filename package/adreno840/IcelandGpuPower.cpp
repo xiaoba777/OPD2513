@@ -923,6 +923,7 @@ extern "C" int32_t iceland_battery_temp_deci(void) __attribute__((weak_import));
 extern "C" volatile uint32_t iceland_pm_lpm __attribute__((weak_import));
 extern "C" volatile uint32_t iceland_thermal_unlock __attribute__((weak_import));
 extern "C" volatile uint32_t iceland_perf_mode __attribute__((weak_import));
+#include "IcelandGpuGovernor.h"
 static void gpuDcvsThread(void *, wait_result_t) {
     uint32_t topMax = IHF_GPU_LEVELS - 1, arg = 0, minLevel = 1;
     if (PE_parse_boot_argn("iceland-gpu-dcvs-max", &arg, sizeof arg) && arg >= 1 && arg < IHF_GPU_LEVELS) topMax = arg;
@@ -933,8 +934,8 @@ static void gpuDcvsThread(void *, wait_result_t) {
     __atomic_store_n(&gDcvsBootEndTicks, mach_absolute_time() + bootBwTicks, __ATOMIC_RELEASE);
     const uint32_t standbyLvl = (topMax >= 5u) ? 5u : topMax;       // L5 = 342 MHz gentle wake standby
     const uint32_t uiLpmFloorLvl = (topMax >= 6u) ? 6u : topMax;    // L6 = 382 MHz (0x3c) low-power PowerSave touch/UI floor
-    const uint32_t uiFloorLvl = (topMax >= 12u) ? 12u : topMax;     // L12 = 646 MHz PowerSave/LPM ceiling & Balanced SVS UI floor
-    const uint32_t uiBalFloorLvl = (topMax >= 12u) ? 12u : topMax;  // L12 = 646 MHz (0x90) Balanced cool 144Hz UI floor
+    const uint32_t uiFloorLvl = (topMax >= 12u) ? 12u : topMax;     // L12 = 646 MHz PowerSave/LPM ceiling
+    const uint32_t uiBalFloorLvl = (topMax >= 10u) ? 10u : topMax;  // L10 = 539 MHz (BW=3) Balanced cool 120Hz UI floor
     const uint32_t uiPerfFloorLvl = (topMax >= 16u) ? 16u : topMax; // L16 = 967 MHz Performance snappy UI floor (unchanged)
     const uint32_t uiDragFloorLvl = (topMax >= 18u) ? 18u : topMax; // L18 = 1200 MHz Extreme UI floor (unchanged)
     const uint32_t start = topMax >= 5u ? 5u : 1u;
@@ -983,9 +984,12 @@ static void gpuDcvsThread(void *, wait_result_t) {
     uint32_t prevMinBw = 3u;
     uint32_t lastSubmitted = gRing.lastSubmitted();
     uint64_t lastFrameT = 0;
+    uint64_t prevFrameNs = 0;
     uint32_t frameStreak = 0;
     bool isIdleFloor = false;
     bool bootBwDone = false;
+    bool wasPaused = false;
+    IcelandGpuGovernor gov;
     __atomic_store_n(&gGpuDcvsReady, 1u, __ATOMIC_RELEASE);
     for (;;) {
         if (__atomic_load_n(&gGpuSleepLocked, __ATOMIC_ACQUIRE) != 0u) {
@@ -1048,8 +1052,9 @@ static void gpuDcvsThread(void *, wait_result_t) {
         thread_block(THREAD_CONTINUE_NULL);
         __atomic_store_n(&gDcvsIdleSleep, 0u, __ATOMIC_RELEASE);
         const uint64_t busy = gpuDcvsBusyTicks(), t = mach_absolute_time();
-        uint64_t ns = 0, sinceSubmit = 0;
+        uint64_t ns = 0, nowNs = 0, sinceSubmit = 0;
         absolutetime_to_nanoseconds(t - lastT, &ns);
+        absolutetime_to_nanoseconds(t, &nowNs);
         if (!ns) continue;
         const uint64_t busyDelta = (busy - lastBusy) * 625 / 12;
         const uint64_t busyNs = busyDelta < ns ? busyDelta : ns;
@@ -1059,13 +1064,21 @@ static void gpuDcvsThread(void *, wait_result_t) {
         if (submitted != lastSubmitted) {
             if (lastFrameT == 0) {
                 lastFrameT = t;
+                prevFrameNs = nowNs;
+                gov.shown(nowNs);
                 frameStreak = 1u;
                 wakeUntil = t + gentleWakeTicks;
             } else {
                 absolutetime_to_nanoseconds(t - lastFrameT, &sinceSubmit);
                 if (sinceSubmit >= 6ull * NSEC_PER_MSEC) {
-                    // Distinct frame or compute tick (>=6 ms apart): single 1 Hz UI frames often submit
-                    // 2-4 CBs within 1-3 ms; ignore sub-6 ms intra-frame CBs so 1 Hz redraws never pin 1200 MHz.
+                    // Distinct frame or compute tick (>=6 ms apart): feed 3-state governor so 24/30/60 fps
+                    // video frames drop into SlowFrames unhurried mode instead of racing to topMax.
+                    gov.shown(nowNs);
+                    if (prevFrameNs > 0 && nowNs > prevFrameNs) {
+                        gov.frame(ihf_gpu_levels[cur].khz, ihf_gpu_levels[topMax].khz,
+                                  prevFrameNs, nowNs, prevFrameNs + 8333333ull, 8333333ull);
+                    }
+                    prevFrameNs = nowNs;
                     if (sinceSubmit <= 120ull * NSEC_PER_MSEC) {
                         if (frameStreak < 16u) ++frameStreak;
                     } else {
@@ -1084,7 +1097,12 @@ static void gpuDcvsThread(void *, wait_result_t) {
         const bool pending = int32_t(submitted - gRing.completedFence()) > 0;
         const bool active = (busyNs * 100ull >= ns * 2ull) || pending;
         const uint32_t busyPct = static_cast<uint32_t>((busyNs * 100ull) / ns);
+        const uint32_t busyPermille = static_cast<uint32_t>((busyNs * 1000ull) / ns);
         const uint32_t clampedBusy = busyPct > 100u ? 100u : busyPct;
+        if (active) {
+            gov.window(nowNs, ihf_gpu_levels[cur].khz, busyPermille > 1000u ? 1000u : busyPermille);
+            wasPaused = false;
+        }
         // Smooth GPU busy % with fast EWMA (alpha=1/4) so 1s UI polling doesn't flicker between 0% and 100%
         static uint32_t gBusySmoothQ4 = 0u;
         gBusySmoothQ4 = (gBusySmoothQ4 * 3u + (clampedBusy << 4)) >> 2;
@@ -1186,22 +1204,55 @@ static void gpuDcvsThread(void *, wait_result_t) {
         uint32_t want = cur;
         if (perfMaxGpuActive) {
             want = top;
+        } else if (!perfHi && !perfMax) {
+            // Balanced & PowerSave: driven by 3-state video/animation/compute governor (IcelandGpuGovernor).
+            if (active) {
+                const uint32_t govKhz = gov.khz();
+                const uint32_t govWant = govKhz ? gpuDcvsLevelFor(uint64_t(govKhz) * 1000ull, top) : minLevel;
+                if (govWant > cur) {
+                    want = govWant;
+                    down = 0;
+                } else if (govWant < cur) {
+                    const uint32_t downTicks = lpmOn ? 3u : 4u;
+                    if (++down >= downTicks + hold) want = (cur - 1u > govWant) ? (cur - 1u) : govWant;
+                } else {
+                    down = 0;
+                }
+            } else {
+                uint64_t idleNs = 0;
+                absolutetime_to_nanoseconds(t - idleSince, &idleNs);
+                const uint64_t deepMs = lpmOn ? 50ull : 140ull;
+                const uint64_t stbyMs = lpmOn ? 28ull : 65ull;
+                if (idleNs >= stbyMs * NSEC_PER_MSEC && !wasPaused) {
+                    gov.pause();
+                    wasPaused = true;
+                }
+                if (idleNs >= deepMs * NSEC_PER_MSEC && cur > minLevel) {
+                    want = minLevel;
+                } else if (idleNs >= stbyMs * NSEC_PER_MSEC && cur > standbyLvl) {
+                    want = standbyLvl;
+                }
+            }
         } else if (smoothBusy >= topBusyThresh || runNs >= topRunMs * NSEC_PER_MSEC) {
             want = top;
         } else {
-            const uint32_t headroomPct = perfMax ? 120u : (perfHi ? 125u : (lpmOn ? 105u : 112u));
+            const uint32_t headroomPct = perfMax ? 120u : 125u;
             const uint32_t up = gpuDcvsLevelFor(need * headroomPct / 100, top);
             if (up > cur) want = up;
             else if (active) {
                 if (cur > minLevel && need * 10 <= uint64_t(ihf_gpu_levels[cur - 1].khz) * 1000 * 8) {
-                    const uint32_t downTicks = perfMax ? 12u : (perfHi ? 10u : (lpmOn ? 3u : 4u));
+                    const uint32_t downTicks = perfMax ? 12u : 10u;
                     if (++down >= downTicks + hold) want = cur - 1;
                 } else down = 0;
             } else {
                 uint64_t idleNs = 0;
                 absolutetime_to_nanoseconds(t - idleSince, &idleNs);
-                const uint64_t deepMs = lpmOn ? 50ull : (perfHi ? 420ull : 140ull);
-                const uint64_t stbyMs = lpmOn ? 28ull : (perfHi ? 180ull : 65ull);
+                const uint64_t deepMs = 420ull;
+                const uint64_t stbyMs = 180ull;
+                if (idleNs >= stbyMs * NSEC_PER_MSEC && !wasPaused) {
+                    gov.pause();
+                    wasPaused = true;
+                }
                 if (idleNs >= deepMs * NSEC_PER_MSEC && cur > minLevel) {
                     want = minLevel;
                 } else if (idleNs >= stbyMs * NSEC_PER_MSEC && cur > standbyLvl) {
@@ -1226,8 +1277,8 @@ static void gpuDcvsThread(void *, wait_result_t) {
             sCpuBwHoldUntil = t + bwHold;
         }
         uint32_t minBw = (perfHi || perfMax) ? 3u : 2u;
-        if ((perfMaxGpuActive || (!lpmOn && (cpuMaxUtil >= bwCpuThresh || t < sCpuBwHoldUntil))) && lastBattT < 425) {
-            minBw = 11u; // Full 83.3 GB/s LPDDR5X/LLCC bandwidth during heavy CPU/GPU workloads, cool at idle
+        if ((perfMaxGpuActive || ((perfHi || perfMax) && (cpuMaxUtil >= bwCpuThresh || t < sCpuBwHoldUntil))) && lastBattT < 425) {
+            minBw = 11u; // Full 83.3 GB/s LPDDR5X/LLCC bandwidth in Performance/Extreme heavy workloads
         } else if (lastGpuT < 1010 && lastBattT < 450) {
             if (perfMax) {
                 if (uiActive || smoothBusy >= 15u || cur >= 15u) minBw = 11u;
@@ -1238,10 +1289,10 @@ static void gpuDcvsThread(void *, wait_result_t) {
                 if (smoothBusy >= 60u || cpuMaxUtil >= 70u) minBw = 7u;
                 else if (uiActive) minBw = 4u;
             } else {
-                // Balanced: BW5 for touch/UI/browsing, BW7 for medium-high load, full BW11 on real heavy load
-                if (smoothBusy >= 65u || cur >= 16u) minBw = 11u;
-                else if (smoothBusy >= 48u || cpuMaxUtil >= 52u || cur >= 14u) minBw = 7u;
-                else if (uiActive || smoothBusy >= 30u || cpuMaxUtil >= 38u) minBw = 5u;
+                // Balanced: avoid spiking BW=11 on light UI or CPU bursts; scale bandwidth smoothly with GPU demand.
+                if (smoothBusy >= 70u || cur >= 17u) minBw = 9u;
+                else if (smoothBusy >= 50u || cur >= 15u) minBw = 7u;
+                else if (uiActive || smoothBusy >= 30u || cur >= 12u) minBw = 5u;
             }
         }
         if (want != cur || bootBwExpired || minBw != prevMinBw) {

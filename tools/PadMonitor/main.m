@@ -19,6 +19,7 @@
 #include <net/if_dl.h>
 #include <arpa/inet.h>
 #include <math.h>
+#include <unistd.h>
 #include "../PadAudio/PadAudioConfig.h"
 
 #define PAD_AUDIO_PROP_STATUS ((uint32_t)'PAST')
@@ -1246,6 +1247,13 @@ static int countExternalPointers(IOHIDManagerRef mgr, IOHIDDeviceRef excludingDe
                     CFStringCompare(prod, CFSTR("Offline HID input probe"), 0) == kCFCompareEqualTo) {
                     continue;
                 }
+                CFBooleanRef builtIn = (CFBooleanRef)IOHIDDeviceGetProperty(d, CFSTR(kIOHIDBuiltInKey));
+                CFStringRef transport = (CFStringRef)IOHIDDeviceGetProperty(d, CFSTR(kIOHIDTransportKey));
+                if (builtIn && CFGetTypeID(builtIn) == CFBooleanGetTypeID() && CFBooleanGetValue(builtIn) &&
+                    transport && CFGetTypeID(transport) == CFStringGetTypeID() &&
+                    CFStringCompare(transport, CFSTR("FIFO"), 0) == kCFCompareEqualTo) {
+                    continue;
+                }
                 cnt++;
             }
             free(vals);
@@ -2112,6 +2120,18 @@ static void displayReconfigCallback(CGDirectDisplayID d, CGDisplayChangeSummaryF
 // ============================================================================
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
+    [NSApp disableRelaunchOnLogin];
+    NSString *myBid = [[NSBundle mainBundle] bundleIdentifier];
+    if (myBid.length > 0) {
+        pid_t me = getpid();
+        for (NSRunningApplication *other in [NSRunningApplication runningApplicationsWithBundleIdentifier:myBid]) {
+            if (other.processIdentifier != me) {
+                [other activateWithOptions:0];
+                [NSApp terminate:nil];
+                return;
+            }
+        }
+    }
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     NSString *iconPath = [[NSBundle mainBundle] pathForResource:@"AppIcon" ofType:@"icns"];
     if (iconPath) {
@@ -2173,6 +2193,7 @@ static void displayReconfigCallback(CGDirectDisplayID d, CGDisplayChangeSummaryF
     self.window.titlebarAppearsTransparent = YES;
     self.window.movableByWindowBackground = YES;
     self.window.delegate = self;
+    self.window.restorable = NO;
     self.window.releasedWhenClosed = NO;
     [self.window center];
 

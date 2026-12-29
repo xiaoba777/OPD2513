@@ -66,8 +66,13 @@ stage_app "PadMonitor.app" "一加平板3Pro控制台.app" "PadMonitor"
 stage_app "PadAudio.app" "PadAudio.app" "PadAudio"
 stage_app "PadFpsHud.app" "帧率浮窗.app" "PadFpsHud"
 
+# Remove obsolete login-vkbd agent and forced Assistive Control settings so opd2513-osk owns OSK selection.
+/bin/rm -f /Library/LaunchAgents/org.unixnu.opd2513-login-vkbd.plist /private/var/ngpu/bin/opd2513-login-vkbd
+/usr/libexec/PlistBuddy -c "Delete :accessibilitySettings:virtualKeyboardOnOff" /Library/Preferences/com.apple.loginwindow.plist 2>/dev/null || true
+/usr/bin/defaults delete /Library/Preferences/com.apple.universalaccess.loginwindow virtualKeyboardOnOff 2>/dev/null || true
+/usr/bin/defaults delete /var/root/Library/Preferences/com.apple.universalaccess virtualKeyboardOnOff 2>/dev/null || true
+
 /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow showInputMenu -bool true || true
-/usr/bin/defaults write /Library/Preferences/com.apple.universalaccess.loginwindow virtualKeyboardOnOff -bool true || true
 if [ -s /private/etc/kcpassword ]; then
     /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string unixnu || true
     /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked -bool false || true
@@ -78,6 +83,7 @@ if /usr/bin/id unixnu >/dev/null 2>&1; then
 fi
 
 /bin/ls -la /Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Contents/MacOS/ShengAudio 2>&1 || true
+/bin/ls -la "/Library/Input Methods/OpdTouchKeyboard.app/Contents/MacOS/OpdTouchKeyboard" /private/var/ngpu/bin/opd2513-osk 2>&1 || true
 echo "=== opd2513-stage done ==="
 exit 0
 """
@@ -196,6 +202,97 @@ def build_apps(board: Path, work: Path, sdk: str, pagesize: str) -> list[str]:
     return cdhashes
 
 
+def build_osk(board: Path, work: Path, sdk: str, pagesize: str) -> list[str]:
+    """Compile and 4K-sign OpdTouchKeyboard.app and opd2513-osk (adapted from yzddmr6/onepluspad-2pro-macos)."""
+    src = board / 'tools/OpdTouchKeyboard'
+    tk_id = 'org.unixnu.inputmethod.touchkeyboard'
+    tk_product = 'OpdTouchKeyboard'
+    tk_app_path = '/Library/Input Methods/OpdTouchKeyboard.app'
+    osk_id = 'org.unixnu.osk'
+
+    common = [
+        'xcrun', 'clang', '-target', 'arm64e-apple-macos15.0', '-isysroot', sdk,
+        '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
+        '-I', str(src),
+        f'-DTOUCH_KEYBOARD_ID="{tk_id}"',
+        f'-DTOUCH_KEYBOARD_PRODUCT="{tk_product}"',
+        f'-DTOUCH_KEYBOARD_APP="{tk_app_path}"',
+    ]
+
+    bin_dir = work / 'bin'
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    osk_bin = bin_dir / 'opd2513-osk'
+    subprocess.run([
+        *common, str(src / 'opd2513-osk.m'),
+        '-framework', 'Carbon', '-framework', 'CoreFoundation', '-framework', 'CoreGraphics',
+        '-framework', 'Foundation', '-framework', 'IOKit', '-lobjc', '-o', str(osk_bin),
+    ], check=True)
+    osk_bin.chmod(0o755)
+    osk_ent = work / 'osk.entitlements.plist'
+    osk_ent.write_bytes(plistlib.dumps({'com.apple.private.accessibility.visuals': True}))
+    subprocess.run([
+        'codesign', '--force', '--sign', '-', '--pagesize', pagesize,
+        '--identifier', osk_id, '--entitlements', str(osk_ent), str(osk_bin),
+    ], check=True)
+    osk_cdhash = verified_cdhash(osk_bin)
+
+    im_dir = work / 'input-methods'
+    app = im_dir / f'{tk_product}.app'
+    (app / 'Contents/MacOS').mkdir(parents=True, exist_ok=True)
+    tk_bin = app / 'Contents/MacOS' / tk_product
+    subprocess.run([
+        *common, str(src / 'TouchKeyboard.m'),
+        f'-F{sdk}/System/Library/PrivateFrameworks',
+        '-framework', 'AppKit', '-framework', 'Carbon', '-framework', 'CoreFoundation',
+        '-framework', 'CoreGraphics', '-framework', 'Foundation', '-framework', 'InputMethodKit',
+        '-framework', 'IOKit', '-framework', 'QuartzCore', '-framework', 'SkyLight',
+        '-lobjc', '-o', str(tk_bin),
+    ], check=True)
+    tk_bin.chmod(0o755)
+    info = {
+        'CFBundleDevelopmentRegion': 'en',
+        'CFBundleDisplayName': 'On-Screen Keyboard',
+        'CFBundleExecutable': tk_product,
+        'CFBundleIdentifier': tk_id,
+        'CFBundleName': 'On-Screen Keyboard',
+        'CFBundlePackageType': 'APPL',
+        'CFBundleVersion': '1',
+        'CFBundleShortVersionString': '1.0',
+        'CFBundleInfoDictionaryVersion': '6.0',
+        'LSMinimumSystemVersion': '14.0',
+        'LSUIElement': True,
+        'InputMethodType': 'palette',
+        'ComponentInvisibleInSystemUI': True,
+        'InputMethodConnectionName': f'{tk_id}_Connection',
+        'InputMethodServerControllerClass': 'TouchKeyboardController',
+        'tsInputMethodCharacterRepertoireKey': ['Latn'],
+    }
+    (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+    for lang, title in (('en', 'On-Screen Keyboard'), ('zh-Hans', '屏幕键盘')):
+        sp = app / f'Contents/Resources/{lang}.lproj/InfoPlist.strings'
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_bytes(plistlib.dumps({'CFBundleDisplayName': title, 'CFBundleName': title}))
+    tk_ent = work / 'touchkeyboard.entitlements.plist'
+    tk_ent.write_bytes(plistlib.dumps({
+        'com.apple.developer.hid.virtual.device': True,
+        'com.apple.private.SkyLight.accessibility.ui': True,
+    }))
+    subprocess.run([
+        'codesign', '--force', '--sign', '-', '--pagesize', pagesize,
+        '--identifier', tk_id, '--entitlements', str(tk_ent), str(app),
+    ], check=True)
+    verified_cdhash(app)
+    tk_cdhash = verified_cdhash(tk_bin)
+
+    agents_dir = work / 'agents'
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    for plist_name in ('org.unixnu.touchkeyboard.plist', 'org.unixnu.osk.plist'):
+        shutil.copyfile(src / plist_name, agents_dir / plist_name)
+        (agents_dir / plist_name).chmod(0o644)
+
+    return [osk_cdhash, tk_cdhash]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--request', type=Path, required=True)
@@ -224,9 +321,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix='opd2513-apps-', dir=out) as td:
         work = Path(td)
         app_cdhashes = build_apps(board, work, sdk, pagesize)
+        osk_cdhashes = build_osk(board, work, sdk, pagesize)
+        all_cdhashes = app_cdhashes + osk_cdhashes
 
         bin_dir = work / 'bin'
-        bin_dir.mkdir()
+        bin_dir.mkdir(parents=True, exist_ok=True)
         stage_sh = bin_dir / 'opd2513-stage.sh'
         stage_sh.write_text(STAGE_SCRIPT, encoding='utf-8')
         stage_sh.chmod(0o755)
@@ -242,7 +341,7 @@ def main():
         }))
 
         agents_dir = work / 'agents'
-        agents_dir.mkdir()
+        agents_dir.mkdir(parents=True, exist_ok=True)
         (agents_dir / 'org.unixnu.padmonitor.plist').write_bytes(plistlib.dumps({
             'Label': 'org.unixnu.padmonitor',
             'LimitLoadToSessionType': 'Aqua',
@@ -265,13 +364,14 @@ def main():
             str(addon), str(candidate),
             'apps', str(work / 'apps'),
             'bin', str(bin_dir),
+            'Library/Input Methods', str(work / 'input-methods'),
             'Library/LaunchDaemons', str(daemons_dir),
             'Library/LaunchAgents', str(agents_dir),
         ], check=True)
         final_addon = out / 'opd2513-full-addon.bin'
         candidate.replace(final_addon)
 
-        missing = sorted(set(app_cdhashes) - existing_trust_hashes(trust.read_bytes()))
+        missing = sorted(set(all_cdhashes) - existing_trust_hashes(trust.read_bytes()))
         final_trust = trust
         if missing:
             cand_trust = work / 'opd2513-owner-trust.bundle'

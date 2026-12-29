@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Adapted from yzddmr6/onepluspad-2pro-macos for OnePlus Pad 3 Pro (OPD2513). -->
+<!-- Event-driven LaunchAgent that decides between OpdTouchKeyboard and the system Accessibility Keyboard. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.unixnu.osk</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/private/var/ngpu/bin/opd2513-osk</string>
+  </array>
+  <key>LimitLoadToSessionType</key>
+  <array>
+    <string>LoginWindow</string>
+    <string>Aqua</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key><false/>
+  </dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+</dict>
+</plist>
