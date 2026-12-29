@@ -278,7 +278,11 @@ void hidWorker(void *, wait_result_t) {
     iceland_power_log("iceland-hid: IcelandMtpDevice(MTCompactV7 trackpad) started=%u active=%u\n",
                       mtpStarted ? 1u : 0u, iceland_mtp_active() ? 1u : 0u);
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    unsigned split = 1, touchHid = 0;
+#else
     unsigned split = 0, touchHid = 0;
+#endif
     PE_parse_boot_argn("touch-split", &split, sizeof split);
     PE_parse_boot_argn("touch-hid", &touchHid, sizeof touchHid);
     if (started && split == 1u && touchHid == 1u) {

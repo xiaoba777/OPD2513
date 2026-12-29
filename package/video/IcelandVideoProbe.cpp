@@ -57,6 +57,7 @@ constexpr unsigned kSidCount     = 4u;
 constexpr uint16_t kSids[kSidCount] = { 0x1940u, 0x1943u, 0x1944u, 0x1a20u };
 constexpr uint32_t kWrapperEfuseMonitor = 0xb0008u;
 const char kFirmware[] = "/private/var/firmware/vpu40_2v.mbn";
+const char kFirmwareFallback[] = "/private/var/ngpu/firmware/video/vpu40_2v.mbn";
 
 enum Stage { StMapped = 1, StDomain, StQueues, StInterrupt, StThreads, StReady };
 
@@ -358,9 +359,15 @@ void zeroDevice(volatile uint8_t *dst, size_t n) {
 int loadFirmwareImage() {
     void *file = nullptr;
     uint64_t size = 0;
-    int rc = sheng_fw_open(kFirmware, &file, &size);
+    const char *fwPath = kFirmware;
+    int rc = sheng_fw_open(fwPath, &file, &size);
     if (rc) {
-        iceland_power_log("[video] fw open %s failed rc=%d\n", kFirmware, rc);
+        iceland_power_log("[video] fw open %s failed rc=%d, trying fallback %s\n", fwPath, rc, kFirmwareFallback);
+        fwPath = kFirmwareFallback;
+        rc = sheng_fw_open(fwPath, &file, &size);
+    }
+    if (rc) {
+        iceland_power_log("[video] fw open %s failed rc=%d\n", fwPath, rc);
         return -rc;
     }
     QcomMdtImage *image = IOMallocType(QcomMdtImage);
@@ -465,7 +472,7 @@ int loadFirmwareImage() {
     sheng_fw_close(file);
     if (!rc) {
         iceland_power_log("[video] fw %s loaded (%llu B -> 0x%llx PAS %u)\n",
-                          kFirmware, (unsigned long long)size, (unsigned long long)kCarveout, QCOM_IRIS_PAS_ID);
+                          fwPath, (unsigned long long)size, (unsigned long long)kCarveout, QCOM_IRIS_PAS_ID);
     }
     return rc;
 }

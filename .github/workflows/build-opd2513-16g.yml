@@ -118,7 +118,7 @@ jobs:
           export CORE_DIR="$WORKSPACE_ROOT/checkouts/UniXNU"
           export SHENG_DIR="$WORKSPACE_ROOT/checkouts/UniXNU-sheng"
           export UEFI_DIR="$RUNNER_TEMP/iceland-uefi"
-          mkdir -p "$WORKSPACE_ROOT/checkouts" "$WORKSPACE_ROOT/inputs/gpu-fw" "$WORKSPACE_ROOT/inputs/touch-fw"
+          mkdir -p "$WORKSPACE_ROOT/checkouts" "$WORKSPACE_ROOT/inputs/gpu-fw" "$WORKSPACE_ROOT/inputs/touch-fw" "$WORKSPACE_ROOT/inputs/bt-fw" "$WORKSPACE_ROOT/inputs/wifi-fw/peach" "$WORKSPACE_ROOT/inputs/video-fw"
           mv "$GITHUB_WORKSPACE/board-src" "$BOARD_DIR"
           {
             echo "WORKSPACE_ROOT=$WORKSPACE_ROOT"
@@ -129,6 +129,9 @@ jobs:
             echo "UNIXNU_DEVICE=$BOARD_DIR"
             echo "UNIXNU_UEFI=$UEFI_DIR"
             echo "ICELAND_GPU_FW_DIR=$WORKSPACE_ROOT/inputs/gpu-fw"
+            echo "ATH12K_WIFI_DIR=$SHENG_DIR/drivers/Ath12kWifi"
+            echo "QCA_BLUETOOTH_DIR=$SHENG_DIR/drivers/QcaBluetooth"
+            echo "OPD2513_INPUTS_DIR=$WORKSPACE_ROOT/inputs"
           } >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
@@ -427,8 +430,7 @@ jobs:
           s = p.read_text(encoding='utf-8')
           s = s.replace('gpu_addon = false', 'gpu_addon = true', 1)
           assert 'gpu_addon = true' in s, 'Failed to set gpu_addon = true in board.toml'
-          s = s.replace('size_mib = 200', 'size_mib = 256', 1)
-          assert 'size_mib = 256' in s, 'Failed to raise size_mib = 256 in board.toml'
+          assert 'size_mib = 200' in s, 'Expected size_mib = 200 in board.toml (must stay <= 224 MiB for OPD2513P trailer)'
           anchor = '  "opd2513-panic-reboot=1",\n'
           assert anchor in s, 'Missing opd2513-panic-reboot=1 anchor in board.toml'
           gpu_args = ('iceland-gpu=11', 'gpu-metal=1', 'gpu-addon=1', 'gpu-bundle-system=1', 'fb-gpu=1')
@@ -436,7 +438,7 @@ jobs:
           if insert:
               s = s.replace(anchor, insert + anchor, 1)
           p.write_text(s, encoding='utf-8')
-          print('Enabled NativeMetal gpu_addon=true, size_mib=256, and Adreno 840 boot-args in board.toml')
+          print('Enabled NativeMetal gpu_addon=true (keeping size_mib=200) and Adreno 840 boot-args in board.toml')
           PY
           fi
 
@@ -518,6 +520,11 @@ jobs:
               ('gpu-fw', 'gen80200_aqe.fw'):  'ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68',
               ('gpu-fw', 'gen80200_zap.mbn'): '36ed0f27e04909bc961286041ae918fbf9f81e7d88381b6b87a1a3ccf12cb862',
               ('touch-fw', 'FW_NT36536_HUAXING.img'): '768ffdf8731a3185b4bcca786422f748c235c97d762ca3f92be1d12e3876b20c',
+              ('bt-fw', 'brhbtfw20.tlv'): 'd08a141776b3329f8cdc80d653b2741689fd56dccf4584dfcb03acb1beeb5952',
+              ('bt-fw', 'brhbtnv20.bin'): 'ce1f139785d894eda081a8d595c57ed046f3f59201865c7a93ac95e9e523ca3c',
+              ('wifi-fw/peach', 'bdwlan.elf'): 'b51db68389a12012d87d00b7173346683a089981c2cd436d46bb005e7ed37b74',
+              ('wifi-fw/peach', 'regdb.bin'): '5d115d782d89689bd79f9992aafd60ef8f7b079c5f6d59dc24131962debcfe14',
+              ('video-fw', 'vpu40_2v.mbn'): '965b3dbac8b0d64efa9e4cbffb3185d2551b044cff3d210a6846aab2e3a919e2',
           }
           lines = ['| File | Bytes | SHA-256 | Match |', '| --- | ---: | --- | --- |']
           for (sub, name), want in expected.items():
@@ -547,9 +554,10 @@ jobs:
           out="$WORKSPACE_ROOT/ath12k-objs"
           mkdir -p "$out"
           PYTHONPATH="$CORE_DIR/scripts" UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.0 \
-            python3 "$SHENG_DIR/scripts/build-ath12k-wifi.py" "$SHENG_DIR/drivers/Ath12kWifi" "$out"
+            python3 "$BOARD_DIR/scripts/build-opd2513-ath12k-wifi.py" "$SHENG_DIR/drivers/Ath12kWifi" "$out"
           count=$(find "$out" -maxdepth 1 -name '*.o' | wc -l | tr -d ' ')
           [ "$count" -gt 0 ] || { echo "::error::Ath12k prebuild produced no .o files"; exit 1; }
+          test -f "$out/build-report.json" || { echo "::error::Ath12k prebuild missing build-report.json"; exit 1; }
           echo "Compiled $count Ath12k objects"
           echo "ICELAND_ATH12K_OBJS_DIR=$out" >> "$GITHUB_ENV"
 
@@ -729,6 +737,9 @@ jobs:
               payload.paths(ctx)[2],
               ctx.work / 'runtime/inputs.json',
               ctx.work / 'runtime/generated.json',
+              ctx.work / 'runtime/wifi-service.json',
+              ctx.work / 'runtime/bluetooth-service.json',
+              ctx.work / 'runtime/firmware-stage-opd2513-video-firmware.json',
               ctx.tree / 'build/native-metal-plugin-macos27/bundle-receipt.json',
               ctx.tree / 'build/native-metal-plugin-macos27/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json',
           ]
