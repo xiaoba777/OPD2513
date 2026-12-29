@@ -13,7 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-BOARD = Path(__file__).resolve().parents[1]
+BOARD = Path(os.environ.get('UNIXNU_DEVICE') or Path(__file__).resolve().parents[1]).resolve()
 
 STAGE_SCRIPT = r"""#!/bin/sh
 set -u
@@ -134,27 +134,27 @@ def existing_trust_hashes(data: bytes) -> set[str]:
     return known
 
 
-def build_apps(work: Path, sdk: str, pagesize: str) -> list[str]:
+def build_apps(board: Path, work: Path, sdk: str, pagesize: str) -> list[str]:
     apps = work / 'apps'
     cdhashes = []
     specs = [
         (
             'PadMonitor.app', 'PadMonitor', 'com.unixnu.padmonitor',
-            BOARD / 'tools/PadMonitor',
-            ['-I', str(BOARD / 'tools/PadAudio'), '-framework', 'Cocoa', '-framework', 'IOKit',
+            board / 'tools/PadMonitor',
+            ['-I', str(board / 'tools/PadAudio'), '-framework', 'Cocoa', '-framework', 'IOKit',
              '-framework', 'CoreGraphics', '-framework', 'CoreAudio', '-framework', 'QuartzCore'],
             None,
         ),
         (
             'PadFpsHud.app', 'PadFpsHud', 'com.unixnu.padfpshud',
-            BOARD / 'tools/PadFpsHud',
+            board / 'tools/PadFpsHud',
             ['-framework', 'Cocoa', '-framework', 'IOKit', '-framework', 'QuartzCore'],
             None,
         ),
         (
             'PadAudio.app', 'PadAudio', 'com.unixnu.padaudio',
-            BOARD / 'tools/PadAudio',
-            ['-I', str(BOARD / 'tools/PadAudio'), '-framework', 'AppKit', '-framework', 'Foundation',
+            board / 'tools/PadAudio',
+            ['-I', str(board / 'tools/PadAudio'), '-framework', 'AppKit', '-framework', 'Foundation',
              '-framework', 'CoreAudio', '-framework', 'CoreFoundation'],
             {
                 'CFBundleName': 'PadAudio',
@@ -201,6 +201,7 @@ def main():
     parser.add_argument('--request', type=Path, required=True)
     request_path = parser.parse_args().request.resolve()
     request = json.loads(request_path.read_text(encoding='utf-8'))
+    board = Path(request.get('device') or os.environ.get('UNIXNU_DEVICE') or BOARD).resolve()
     tree = Path(request['tree']).resolve()
     out = Path(request['output']).resolve()
     pagesize = str(request.get('page_size') or os.environ.get('UNIXNU_PAGE_SIZE', '4096'))
@@ -222,7 +223,7 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='opd2513-apps-', dir=out) as td:
         work = Path(td)
-        app_cdhashes = build_apps(work, sdk, pagesize)
+        app_cdhashes = build_apps(board, work, sdk, pagesize)
 
         bin_dir = work / 'bin'
         bin_dir.mkdir()

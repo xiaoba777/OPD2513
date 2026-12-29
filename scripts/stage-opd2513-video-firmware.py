@@ -8,7 +8,7 @@ import os
 import shutil
 from pathlib import Path
 
-BOARD = Path(__file__).resolve().parents[1]
+BOARD = Path(os.environ.get('UNIXNU_DEVICE') or Path(__file__).resolve().parents[1]).resolve()
 
 
 def main():
