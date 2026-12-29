@@ -1,0 +1,10 @@
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -16,6 +16,7 @@
+ #define __ARM_VFP__               4
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
++#define __ARM_V8_CRYPTO_EXTENSIONS__ 1
+ /*
+  * Full 4 KiB L1 page table (T1SZ_BOOT=25 -> 39-bit / 512 GiB kernel VA) paired with
+  * ARM_PARAMETERIZED_PMAP so user pmaps run 4-level L0->L1->L2->L3 47-bit TTBR0

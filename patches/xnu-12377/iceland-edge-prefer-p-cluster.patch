@@ -1,0 +1,165 @@
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 768efa7..0b047cd 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1470,10 +1470,26 @@ sched_clutch_destroy(
+  * preference stored at the clutch_bucket_group.
+  */
+ 
++/*
++ * On non-Apple AMP platforms (e.g. SM8850P) without CLPC pushing per-TG
++ * preferred cluster updates, all bucket groups stay initialized to
++ * sched_boot_pset (E/M-cluster). Once sched_edge_cpu_init_completed() has
++ * installed the P->E weighted_spill edge matrix, route FG/IN/DF/FIXPRI
++ * workloads to the P-cluster by default while keeping UT/BG on E/M.
++ */
++static _Atomic int sched_edge_default_p_pset_id = -1;
++
+ static pset_id_t
+ sched_edge_clutch_bucket_group_preferred_pset(sched_clutch_bucket_group_t clutch_bucket_group)
+ {
+-	return os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++	pset_id_t pref = os_atomic_load(&clutch_bucket_group->scbg_preferred_pset, relaxed);
++	if (pref == sched_boot_pset->pset_id && clutch_bucket_group->scbg_bucket <= TH_BUCKET_SHARE_DF) {
++		int p_id = os_atomic_load(&sched_edge_default_p_pset_id, acquire);
++		if (p_id >= 0 && p_id < sched_num_psets) {
++			return (pset_id_t)p_id;
++		}
++	}
++	return pref;
+ }
+ 
+ static pset_id_t
+@@ -3199,6 +3215,26 @@ sched_clutch_thread_group_recommendation_change(struct thread_group *tg, cluster
+ 
+ #endif /* !SCHED_TEST_HARNESS */
+ 
++static bool
++sched_clutch_thread_avoid_processor(processor_t processor, thread_t thread, __unused ast_t reason)
++{
++	if (thread == THREAD_NULL || (thread->state & TH_IDLE) ||
++	    thread->bound_processor != PROCESSOR_NULL ||
++	    thread->sched_pri >= BASEPRI_RTQUEUES ||
++	    thread->th_sched_bucket > TH_BUCKET_SHARE_UT) {
++		return false;
++	}
++	uint64_t p_mask = sched_p_cluster_cpu_mask();
++	if (p_mask == 0 || bit_test(p_mask, processor->cpu_id)) {
++		return false;
++	}
++	processor_set_t pset = processor->processor_set;
++	if (pset == PROCESSOR_SET_NULL) {
++		return false;
++	}
++	return (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & p_mask) != 0;
++}
++
+ const struct sched_dispatch_table sched_clutch_dispatch = {
+ 	.sched_name                                     = "clutch",
+ 	.init                                           = sched_clutch_init,
+@@ -3219,8 +3255,8 @@ const struct sched_dispatch_table sched_clutch_dispatch = {
+ 	.processor_runq_count                           = sched_clutch_runq_count,
+ 	.processor_bound_count                          = sched_clutch_processor_bound_count,
+ 	.multiple_psets_enabled                         = TRUE,
+-	.avoid_processor_enabled                        = FALSE,
+-	.thread_avoid_processor                         = NULL,
++	.avoid_processor_enabled                        = TRUE,
++	.thread_avoid_processor                         = sched_clutch_thread_avoid_processor,
+ 	.update_thread_bucket                           = sched_clutch_update_thread_bucket,
+ 	.cpu_init_completed                             = NULL,
+ 	.thread_eligible_for_pset                       = NULL,
+@@ -6461,6 +6497,13 @@ sched_edge_cpu_init_completed(void)
+ #if DEVELOPMENT || DEBUG
+ 	assert(sched_edge_config_verify());
+ #endif /* DEVELOPMENT || DEBUG */
++	for (int pset_id = 0; pset_id < sched_num_psets; pset_id++) {
++		processor_set_t pset = pset_for_id(pset_id);
++		if (pset != PROCESSOR_SET_NULL && pset->pset_type == PSET_AMP_P) {
++			os_atomic_store(&sched_edge_default_p_pset_id, pset_id, release);
++			break;
++		}
++	}
+ 	splx(s);
+ }
+ 
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index b2aae03..02a4235 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5097,6 +5097,32 @@ choose_processor_smt(
+  *	The thread must be locked.  The pset must be locked,
+  *	and the resulting pset is locked on return.
+  */
++uint64_t
++sched_p_cluster_cpu_mask(void)
++{
++#if defined(__arm64__)
++	static _Atomic uint64_t cached_mask = 0;
++	static _Atomic int initialized = 0;
++	if (__improbable(os_atomic_load(&initialized, acquire) == 0)) {
++		const ml_topology_info_t *topo = ml_get_topology_info();
++		if (topo != NULL && topo->num_cpus > 0 && topo->cpus != NULL) {
++			uint64_t mask = 0;
++			for (unsigned int i = 0; i < topo->num_cpus; i++) {
++				if (topo->cpus[i].cluster_type == CLUSTER_TYPE_P && topo->cpus[i].cpu_id < 64)
++					mask |= (1ULL << topo->cpus[i].cpu_id);
++			}
++			os_atomic_store(&cached_mask, mask, relaxed);
++			os_atomic_store(&initialized, 1, release);
++			return mask;
++		}
++		return 0;
++	}
++	return os_atomic_load(&cached_mask, relaxed);
++#else
++	return 0;
++#endif
++}
++
+ processor_t
+ choose_processor(
+ 	processor_set_t         starting_pset,
+@@ -5138,6 +5164,11 @@ choose_processor(
+ 				 */
+ 				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
+ 					uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
++					uint64_t p_mask = (thread->sched_pri < BASEPRI_RTQUEUES && thread->th_sched_bucket <= TH_BUCKET_SHARE_UT) ? sched_p_cluster_cpu_mask() : 0;
++					if (p_mask != 0 && !bit_test(p_mask, processor->cpu_id) && (idle_map & p_mask) != 0) {
++						processor = PROCESSOR_NULL;
++						break;
++					}
+ 					uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
+ 					/*
+ 					 * If the rotation bitmask to force a migration is set for this core and there's an idle core that
+@@ -5211,6 +5242,19 @@ choose_processor(
+ 		 * Choose an idle processor, in pset traversal order
+ 		 */
+ 		uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
++		uint64_t p_mask = (thread->th_sched_bucket <= TH_BUCKET_SHARE_UT) ? sched_p_cluster_cpu_mask() : 0;
++		if (p_mask != 0) {
++			uint64_t p_idle_map = idle_map & p_mask;
++			if (p_idle_map != 0) {
++				int p_cpuid = lsb_next(p_idle_map, pset->cpu_preferred_last_chosen);
++				if (p_cpuid < 0) p_cpuid = lsb_first(p_idle_map);
++				if (p_cpuid >= 0) {
++					processor = processor_array[p_cpuid];
++					pset->cpu_preferred_last_chosen = p_cpuid;
++					return processor;
++				}
++			}
++		}
+ 		uint64_t preferred_idle_map = idle_map & pset->perfcontrol_cpu_preferred_bitmask;
+ 
+ 		/* there shouldn't be a pending AST if the processor is idle */
+diff --git a/osfmk/kern/sched_prim.h b/osfmk/kern/sched_prim.h
+index 9bab2da..b09f605 100644
+--- a/osfmk/kern/sched_prim.h
++++ b/osfmk/kern/sched_prim.h
+@@ -888,6 +888,7 @@ extern const struct sched_dispatch_table sched_amp_dispatch;
+ 
+ #if CONFIG_SCHED_CLUTCH
+ extern const struct sched_dispatch_table sched_clutch_dispatch;
++extern uint64_t sched_p_cluster_cpu_mask(void);
+ #define SCHED(f) (sched_clutch_dispatch.f)
+ #else /* CONFIG_SCHED_CLUTCH */
+ extern const struct sched_dispatch_table sched_dualq_dispatch;

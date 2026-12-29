@@ -1,0 +1,55 @@
+name: OPD2513 Cloud Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Build target (pure-source companion apps only)
+        type: choice
+        required: true
+        default: apps
+        options:
+          - apps
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-build-${{ github.ref }}-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  build-apps:
+    if: inputs.target == 'apps'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and sign companion apps (arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist build
+          build_app() {
+            local src="$1" app="$2" bin="$3" bid="$4"; shift 4
+            local dir="build/${app}"
+            rm -rf "$dir" && mkdir -p "${dir}/Contents/MacOS" "${dir}/Contents/Resources"
+            cp "${src}/Info.plist" "${dir}/Contents/Info.plist"
+            [[ -f "${src}/AppIcon.icns" ]] && cp "${src}/AppIcon.icns" "${dir}/Contents/Resources/AppIcon.icns"
+            clang -arch arm64 -mmacosx-version-min=15.0 -Os -fobjc-arc "${src}/main.m" "$@" -o "${dir}/Contents/MacOS/${bin}"
+            chmod 755 "${dir}/Contents/MacOS/${bin}"
+            codesign --force --sign - --identifier "$bid" "$dir"
+            ditto -c -k --sequesterRsrc --keepParent "$dir" "dist/${bin}.app.zip"
+            (cd dist && shasum -a 256 "${bin}.app.zip" > "${bin}.app.zip.sha256")
+          }
+          build_app "tools/PadMonitor" "一加平板3Pro控制台.app" "PadMonitor" "com.unixnu.padmonitor" -Itools/PadAudio -framework Cocoa -framework IOKit -framework CoreGraphics -framework CoreAudio -framework QuartzCore
+          build_app "tools/PadFpsHud" "帧率浮窗.app" "PadFpsHud" "com.unixnu.padfpshud" -framework Cocoa -framework IOKit -framework QuartzCore
+          build_app "tools/PadSwitchAndroid" "一键切换安卓.app" "PadSwitchAndroid" "com.unixnu.padswitchandroid" -framework Cocoa
+          build_app "tools/PadUpdater" "UniXNU更新器.app" "PadUpdater" "com.unixnu.padupdater" -framework Cocoa -framework Security
+          python3 -c 'import datetime,hashlib,json,os; from pathlib import Path; d=Path("dist"); items=[{"name":z.name,"size":z.stat().st_size,"sha256":hashlib.sha256(z.read_bytes()).hexdigest()} for z in sorted(d.glob("*.app.zip"))]; (d/"ota-manifest.json").write_text(json.dumps({"schema":1,"device":"opd2513","commit":os.environ["GITHUB_SHA"],"built_at":datetime.datetime.now(datetime.timezone.utc).isoformat(),"artifacts":items},indent=2)+"\n")'
+          cat dist/ota-manifest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: opd2513-companion-apps
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error

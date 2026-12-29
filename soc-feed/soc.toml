@@ -1,0 +1,9 @@
+schema_version = 2
+
+[soc]
+name = "sm8850"
+description = "Qualcomm SM8850P (Snapdragon 8 Elite Gen 5, canoe / kaanapali) SoC feed for iceland 12GB+256GB"
+
+[components]
+# Board board.toml [components].include overrides this list for iceland builds.
+include = ["ArmCpu", "ArmDTPlatform"]

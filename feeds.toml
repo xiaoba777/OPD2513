@@ -1,0 +1,5 @@
+[[source]]
+name = "sm8850"
+kind = "soc"
+# Self-contained SM8850P SoC feed vendored from Weizhan-dtx/UniXNU-iceland-12g (source-only).
+local = "soc-feed"

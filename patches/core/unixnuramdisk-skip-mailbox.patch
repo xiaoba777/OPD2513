@@ -1,0 +1,47 @@
+diff --git a/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
+--- a/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
++++ b/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c
+@@ -224,29 +224,22 @@
+   UINT64      End;
+   EFI_HANDLE  Handle;
+ 
+-  CONST UINT64 *Mailbox = (CONST UINT64 *)(UINTN)0xA70FF000ULL;
+-
+-  if ((Mailbox[0] == 0x314B44524E584E55ULL) && (Mailbox[1] != 0) &&
+-      (Mailbox[2] >= PACKED_HEADER_SIZE) && (Mailbox[2] <= 256ULL * 1024 * 1024) &&
+-      (Mailbox[1] <= MAX_UINT64 - Mailbox[2]) &&
+-      (CompareMem ((CONST VOID *)(UINTN)Mailbox[1], "UNXNFAT1", 8) == 0))
++  // OPD2513: never dereference the hardcoded mailbox 0xA70FF000. That address is
++  // not mapped on OPD2513's physical memory layout and faults immediately in
++  // PublishInitrd() with a synchronous data abort. Read /chosen (populated by the
++  // bootloader with linux,initrd-start / linux,initrd-end) directly instead.
++  Chosen = FdtPathOffset (Fdt, "/chosen");
++  StartProp = (Chosen >= 0) ? FdtGetProp (Fdt, Chosen, "linux,initrd-start", &StartLength) : NULL;
++  EndProp   = (Chosen >= 0) ? FdtGetProp (Fdt, Chosen, "linux,initrd-end", &EndLength) : NULL;
++  if ((StartProp != NULL) && (EndProp != NULL) &&
++      ((StartLength == 4) || (StartLength == 8)) && ((EndLength == 4) || (EndLength == 8)))
+   {
+-    Start = Mailbox[1];
+-    End   = Mailbox[1] + Mailbox[2];
+-    DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: using embedded payload mailbox 0x%lx-0x%lx\n", Start, End));
++    Start = ReadCells (StartProp, StartLength / 4);
++    End   = ReadCells (EndProp, EndLength / 4);
++    DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: using /chosen initrd 0x%lx-0x%lx\n", Start, End));
+   } else {
+-    Chosen = FdtPathOffset (Fdt, "/chosen");
+-    StartProp = (Chosen >= 0) ? FdtGetProp (Fdt, Chosen, "linux,initrd-start", &StartLength) : NULL;
+-    EndProp   = (Chosen >= 0) ? FdtGetProp (Fdt, Chosen, "linux,initrd-end", &EndLength) : NULL;
+-    if ((StartProp != NULL) && (EndProp != NULL) &&
+-        ((StartLength == 4) || (StartLength == 8)) && ((EndLength == 4) || (EndLength == 8)))
+-    {
+-      Start = ReadCells (StartProp, StartLength / 4);
+-      End   = ReadCells (EndProp, EndLength / 4);
+-    } else {
+-      DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: no initrd in mailbox or /chosen\n"));
+-      return;
+-    }
++    DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: no initrd in /chosen (chosen offset %d)\n", Chosen));
++    return;
+   }
+   if (End <= Start) {
+     DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: empty initrd 0x%lx-0x%lx\n", Start, End));

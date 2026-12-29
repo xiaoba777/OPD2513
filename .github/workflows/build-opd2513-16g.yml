@@ -1,0 +1,610 @@
+name: Build OPD2513 16G+512G (macOS 27.3, Slot _a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: Preferred Xcode version on macos-26 (/Applications/Xcode_<version>.app)
+        required: true
+        default: "26.6"
+        type: string
+      core_ref:
+        description: UniXNU core commit
+        required: true
+        default: "484b8a6c688ff05271750ee98a81ebfb4a422453"
+        type: string
+      sheng_ref:
+        description: UniXNU-sheng commit supplying Ath12kWifi / ShengHidInput / QcaBluetooth / QcomDwc3 / QcomIris
+        required: true
+        default: "1b09355ba2d2ddff138573d483cca2ad27b5903f"
+        type: string
+      uefi_ref:
+        description: UniXNU/uefi-iceland commit (4972f097 exposes full 16 GB LPDDR5X memory map)
+        required: true
+        default: "4972f097dbd28a88a7480f5cb3e0f20e0a7c6c4d"
+        type: string
+      firmware_repo:
+        description: Private firmware repository (owner/name, read via FIRMWARE_DEPLOY_KEY)
+        required: true
+        default: "xiaoba777/opd2513-firmware-private"
+        type: string
+      firmware_ref:
+        description: Private firmware repository branch or commit
+        required: true
+        default: "main"
+        type: string
+      nativemetal_repo:
+        description: NativeMetal repository (used only when enable_native_metal=true)
+        required: false
+        default: "zhangxucheng018/NativeMetal"
+        type: string
+      nativemetal_ref:
+        description: NativeMetal branch or commit
+        required: false
+        default: "iceland/a840-main"
+        type: string
+      enable_native_metal:
+        description: Build arm64e NativeAdrenoMetal.bundle for GPU acceleration (keep false for first bring-up build)
+        required: true
+        type: boolean
+        default: false
+      build_userdata:
+        description: Also build SHNGROOT userdata-root.img (large download; uploaded zstd-compressed in 4 GiB parts)
+        required: true
+        type: boolean
+        default: false
+      preflight_only:
+        description: Only run unixnu fetch and release --check (no firmware, IPSW or kernel build needed)
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opd2513-16g-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID || '25130001' }}
+      LAB_USER: ${{ vars.UNIXNU_LAB_USER || 'unixnu' }}
+    steps:
+      - name: Check out this board repository
+        uses: actions/checkout@v4
+        with:
+          path: board-src
+          persist-credentials: false
+
+      - name: Check out private firmware repository (read-only deploy key)
+        if: ${{ !inputs.preflight_only }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.firmware_repo }}
+          ref: ${{ inputs.firmware_ref }}
+          path: firmware-private
+          ssh-key: ${{ secrets.FIRMWARE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Arrange checkouts/<name> and inputs/ workspace layout
+        id: layout
+        run: |
+          set -euo pipefail
+          export WORKSPACE_ROOT="$RUNNER_TEMP/iceland-ws"
+          export BOARD_DIR="$WORKSPACE_ROOT/checkouts/UniXNU-iceland"
+          export CORE_DIR="$WORKSPACE_ROOT/checkouts/UniXNU"
+          export SHENG_DIR="$WORKSPACE_ROOT/checkouts/UniXNU-sheng"
+          export UEFI_DIR="$RUNNER_TEMP/iceland-uefi"
+          mkdir -p "$WORKSPACE_ROOT/checkouts" "$WORKSPACE_ROOT/inputs/gpu-fw" "$WORKSPACE_ROOT/inputs/touch-fw"
+          mv "$GITHUB_WORKSPACE/board-src" "$BOARD_DIR"
+          {
+            echo "WORKSPACE_ROOT=$WORKSPACE_ROOT"
+            echo "BOARD_DIR=$BOARD_DIR"
+            echo "CORE_DIR=$CORE_DIR"
+            echo "SHENG_DIR=$SHENG_DIR"
+            echo "UEFI_DIR=$UEFI_DIR"
+            echo "UNIXNU_DEVICE=$BOARD_DIR"
+            echo "UNIXNU_UEFI=$UEFI_DIR"
+            echo "ICELAND_GPU_FW_DIR=$WORKSPACE_ROOT/inputs/gpu-fw"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Select Xcode and validate inputs
+        env:
+          PREFERRED_XCODE: ${{ inputs.xcode }}
+          PREFLIGHT_ONLY: ${{ inputs.preflight_only }}
+        run: |
+          set -euo pipefail
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_${PREFERRED_XCODE}.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_${PREFERRED_XCODE}.app/Contents/Developer"
+          else
+            for d in $(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V -r); do
+              if [ -d "$d/Contents/Developer" ]; then
+                XCODE_DEV="$d/Contents/Developer"
+                break
+              fi
+            done
+          fi
+          if [ -z "$XCODE_DEV" ] && [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "::error::No usable Xcode found under /Applications"; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          echo "Selected DEVELOPER_DIR=$XCODE_DEV"
+          "$XCODE_DEV/usr/bin/xcodebuild" -version
+          [ -f "$BOARD_DIR/board.toml" ] || { echo "::error::board.toml missing"; exit 1; }
+          if [ "$PREFLIGHT_ONLY" != "true" ]; then
+            python3 - <<'PY' || { echo "::error::UNIXNU_UNIQUE_CHIP_ID must be 1..16 non-zero hex digits"; exit 1; }
+          import os
+          v = os.environ.get('UNIXNU_UNIQUE_CHIP_ID', '').strip()
+          ok = 1 <= len(v) <= 16 and all(c in '0123456789abcdefABCDEF' for c in v) and int(v, 16) > 0
+          raise SystemExit(0 if ok else 1)
+          PY
+          fi
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 glslang blacktop/tap/ipsw
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d "$(brew --prefix rustup)/bin" ]; then
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Report toolchain
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          clang --version | head -n 1
+          "$(brew --prefix llvm)/bin/clang" --version | head -n 1
+          python3 --version
+          for t in git make clang cmake ninja pkg-config bison unifdef ld.lld mformat mcopy dtc zstd ipsw gh jq; do
+            printf '%-12s %s\n' "$t" "$(command -v "$t" || echo MISSING)"
+          done
+          df -h "$WORKSPACE_ROOT"
+
+      - name: Clone UniXNU, UniXNU-sheng, and uefi-iceland (full 16 GB map)
+        env:
+          CORE_REF: ${{ inputs.core_ref }}
+          SHENG_REF: ${{ inputs.sheng_ref }}
+          UEFI_REF: ${{ inputs.uefi_ref }}
+          ENABLE_NM: ${{ inputs.enable_native_metal }}
+          NM_REPO: ${{ inputs.nativemetal_repo }}
+          NM_REF: ${{ inputs.nativemetal_ref }}
+        run: |
+          set -euo pipefail
+          git clone --no-tags https://github.com/UniXNU/UniXNU.git "$CORE_DIR"
+          git -C "$CORE_DIR" checkout --detach "$CORE_REF"
+          git -C "$CORE_DIR" submodule update --init --recursive -- drivers/DarwinBoot drivers/QcomGeniSpi
+
+          for p in "$BOARD_DIR"/patches/core/*.patch; do
+            [ -f "$p" ] || continue
+            echo "Applying core patch: $p"
+            git -C "$CORE_DIR" apply --check "$p"
+            git -C "$CORE_DIR" apply "$p"
+          done
+
+          git clone --no-tags https://github.com/UniXNU/UniXNU-sheng.git "$SHENG_DIR"
+          git -C "$SHENG_DIR" checkout --detach "$SHENG_REF"
+          git -C "$SHENG_DIR" submodule update --init --recursive -- \
+            drivers/Ath12kWifi drivers/ShengHidInput drivers/QcaBluetooth drivers/QcomDwc3 drivers/QcomIris
+
+          for attempt in 1 2 3; do
+            if python3 "$SHENG_DIR/drivers/QcomIris/tools/fetch-sources.py"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::QcomIris tools/fetch-sources.py failed after 3 attempts"
+              exit 1
+            fi
+            sleep 10
+          done
+
+          git clone --no-tags https://github.com/UniXNU/uefi-iceland.git "$UEFI_DIR"
+          git -C "$UEFI_DIR" checkout --detach "$UEFI_REF"
+          echo "Using unmodified full-16GB uefi-iceland @ $UEFI_REF"
+
+          if [ "$ENABLE_NM" = "true" ]; then
+            git clone --no-tags --depth 1 --branch "$NM_REF" "https://github.com/${NM_REPO}.git" "$WORKSPACE_ROOT/NativeMetal"
+            echo "NATIVE_METAL_DIR=$WORKSPACE_ROOT/NativeMetal" >> "$GITHUB_ENV"
+            echo "UNIXNU_NATIVEMETAL_DIR=$WORKSPACE_ROOT/NativeMetal" >> "$GITHUB_ENV"
+            rustup toolchain install 1.98.0 --profile minimal --component rust-src
+            python3 - "$BOARD_DIR/board.toml" <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          s = p.read_text(encoding='utf-8')
+          s = s.replace('gpu_addon = false', 'gpu_addon = true')
+          if '"Adreno740"' not in s:
+              s = s.replace('"AdrenoFirmware",\n', '"Adreno740",\n  "AdrenoFirmware",\n', 1)
+          if '"NativeMetal"' not in s:
+              s = s.replace('"AdrenoPM4",\n', '"AdrenoPM4",\n  "NativeMetal",\n', 1)
+          if '"gpu-addon=1"' not in s:
+              s = s.replace('  "opd2513-panic-reboot=1",\n', '  "opd2513-panic-reboot=1",\n  "gpu-addon=1",\n', 1)
+          p.write_text(s, encoding='utf-8')
+          print('Enabled NativeMetal gpu_addon in board.toml')
+          PY
+          fi
+
+      - name: Strip clang warning flags removed in Xcode 26.6
+        run: |
+          python3 - "$CORE_DIR" "$SHENG_DIR" "$BOARD_DIR" <<'PY'
+          import ast, re, sys
+          from pathlib import Path
+          flags = ('-Wno-unnecessary-virtual-specifier', '-Wno-unused-but-set-global')
+          flag_alt = '|'.join(re.escape(f) for f in flags)
+          py_tuple_2_after = re.compile(rf"""(?<![A-Za-z0-9_.\]\)])\(\s*(['"])(?:{flag_alt})\1[ \t]*,[ \t\r\n]*([^,\[\]()\r\n]+?)[ \t\r\n]*\)""")
+          py_tuple_2_before = re.compile(rf"""(?<![A-Za-z0-9_.\]\)])\(\s*([^,\[\]()\r\n]+?)[ \t\r\n]*,[ \t\r\n]*(['"])(?:{flag_alt})\2[ \t\r\n]*\)""")
+          py_elem_after = re.compile(rf"""(['"])(?:{flag_alt})\1[ \t]*,[ \t]*(?:\r?\n[ \t]*)?""")
+          py_elem_before = re.compile(rf"""[ \t]*,[ \t]*(?:\r?\n[ \t]*)?(['"])(?:{flag_alt})\1""")
+          py_elem_solo = re.compile(rf"""(?<=\[)[ \t]*(['"])(?:{flag_alt})\1[ \t]*(?=\])|(?<=\()[ \t]*(['"])(?:{flag_alt})\2[ \t]*(?=\))""")
+          override_flag = re.compile(rf"""[ \t]*\+(?:{flag_alt})(?![A-Za-z0-9_-])""")
+          inline_flag = re.compile(rf"""[ \t]+(?:{flag_alt})(?![A-Za-z0-9_-])|(?<![A-Za-z0-9_-])(?:{flag_alt})[ \t]+|(?<![A-Za-z0-9_-])(?:{flag_alt})(?![A-Za-z0-9_-])""")
+          for arg in sys.argv[1:]:
+              root = Path(arg)
+              for p in root.rglob('*'):
+                  if not p.is_file():
+                      continue
+                  if p.suffix not in ('.py', '.sh', '.toml', '.mk', '.txt', '.inc') and not p.name.endswith('_defconfig'):
+                      continue
+                  try:
+                      text = p.read_text(encoding='utf-8')
+                  except Exception:
+                      continue
+                  if not any(flag in text for flag in flags):
+                      continue
+                  new = text
+                  if p.suffix == '.py':
+                      new = py_tuple_2_after.sub(r'(\2,)', new)
+                      new = py_tuple_2_before.sub(r'(\1,)', new)
+                      new = py_elem_after.sub('', new)
+                      new = py_elem_before.sub('', new)
+                      new = py_elem_solo.sub('', new)
+                  new = override_flag.sub('', new)
+                  new = inline_flag.sub('', new)
+                  if new != text:
+                      if p.suffix == '.py':
+                          ast.parse(new, filename=str(p))
+                      p.write_text(new, encoding='utf-8')
+                      print('stripped', p)
+          PY
+
+      - name: Fetch dependencies and verify patch series
+        working-directory: ${{ runner.temp }}/iceland-ws/checkouts/UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig iceland_macos_defconfig -D "$BOARD_DIR"
+          ./unixnu fetch -D "$BOARD_DIR"
+          ./unixnu release --check --no-deps -D "$BOARD_DIR"
+
+      - name: Stage and SHA-256-verify owner OPD2513 firmware
+        if: ${{ !inputs.preflight_only }}
+        run: |
+          set -euo pipefail
+          python3 - "$GITHUB_WORKSPACE/firmware-private/inputs" "$WORKSPACE_ROOT/inputs" <<'PY'
+          import hashlib, os, shutil, sys
+          from pathlib import Path
+          src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+          expected = {
+              ('gpu-fw', 'gen80200_gmu.bin'): '7e2f9381dbae6ba3eda632e51e07377a90a9549e2e164a033255ab4ecd431ba8',
+              ('gpu-fw', 'gen80200_sqe.fw'):  '1f1c7bae8050a9910902ec42b3d741ff3a68bc21114dea966a502ade2a9b606d',
+              ('gpu-fw', 'gen80200_aqe.fw'):  'ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68',
+              ('gpu-fw', 'gen80200_zap.mbn'): '36ed0f27e04909bc961286041ae918fbf9f81e7d88381b6b87a1a3ccf12cb862',
+              ('touch-fw', 'FW_NT36536_HUAXING.img'): '768ffdf8731a3185b4bcca786422f748c235c97d762ca3f92be1d12e3876b20c',
+          }
+          lines = ['| File | Bytes | SHA-256 | Match |', '| --- | ---: | --- | --- |']
+          for (sub, name), want in expected.items():
+              sp = src / sub / name
+              dp = dst / sub / name
+              dp.parent.mkdir(parents=True, exist_ok=True)
+              if not sp.is_file():
+                  raise SystemExit(f'Missing firmware blob: {sp}')
+              shutil.copyfile(sp, dp)
+              data = dp.read_bytes()
+              got = hashlib.sha256(data).hexdigest()
+              if got != want:
+                  raise SystemExit(f'SHA-256 mismatch for {sub}/{name}: got {got}, want {want}')
+              lines.append(f'| `{sub}/{name}` | {len(data)} | `{got}` | yes |')
+          summary = '\n'.join(lines)
+          print(summary)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as fh:
+              fh.write('\n## OPD2513 16G+512G Firmware Verification\n\n' + summary + '\n')
+          PY
+
+      - name: Prebuild Ath12k Wi-Fi kernel objects
+        if: ${{ !inputs.preflight_only }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$WORKSPACE_ROOT/ath12k-objs"
+          mkdir -p "$out"
+          PYTHONPATH="$CORE_DIR/scripts" UNIXNU_XNU_ARCH=arm64e UNIXNU_IOS_VERSION=27.0 \
+            python3 "$SHENG_DIR/scripts/build-ath12k-wifi.py" "$SHENG_DIR/drivers/Ath12kWifi" "$out"
+          count=$(find "$out" -maxdepth 1 -name '*.o' | wc -l | tr -d ' ')
+          [ "$count" -gt 0 ] || { echo "::error::Ath12k prebuild produced no .o files"; exit 1; }
+          echo "Compiled $count Ath12k objects"
+          echo "ICELAND_ATH12K_OBJS_DIR=$out" >> "$GITHUB_ENV"
+
+      - name: Restore cached Data seed (200 GiB)
+        if: ${{ !inputs.preflight_only }}
+        id: seed_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/iceland-seed/data.dbr
+          key: opd2513-16g-data-seed-200g-0D5A03BA-A045-4978-B6C0-F38FEBD8EC96-v1
+
+      - name: Create Data seed (macOS APFS template, 200 GiB, fixed UUID)
+        if: ${{ !inputs.preflight_only }}
+        id: seed
+        working-directory: ${{ runner.temp }}/iceland-ws/checkouts/UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SEED_PATH: ${{ runner.temp }}/iceland-seed/data.dbr
+          SEED_CACHE_HIT: ${{ steps.seed_cache.outputs.cache-hit }}
+          LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$SEED_PATH")"
+          if [ "$SEED_CACHE_HIT" = "true" ] && [ -s "$SEED_PATH" ]; then
+            echo "Reusing cached 200 GiB Data seed"
+          else
+            rm -f "$SEED_PATH"
+            python3 - "$BOARD_DIR" "$RUNNER_TEMP/seed-info.json" <<'PY'
+          import json, os, re, sys, tomllib
+          from pathlib import Path
+          board = Path(sys.argv[1])
+          text = (board / 'configs/iceland_macos_defconfig').read_text()
+          uuid = re.search(r'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="([^"]+)"', text).group(1)
+          doc = tomllib.loads((board / 'board.toml').read_text())
+          gib = doc['payload']['runtime']['data_gib']
+          sys.path.insert(0, os.path.join(os.environ['CORE_DIR'], 'scripts'))
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          ctx = Context(parser().parse_args(['status', '-D', str(board), '--json']))
+          os_image = Ipsw(ctx).disk_image('OS')
+          Path(sys.argv[2]).write_text(json.dumps({'uuid': uuid, 'gib': gib, 'os_image': str(os_image)}))
+          PY
+            uuid=$(jq -r '.uuid' "$RUNNER_TEMP/seed-info.json")
+            gib=$(jq -r '.gib' "$RUNNER_TEMP/seed-info.json")
+            os_image=$(jq -r '.os_image' "$RUNNER_TEMP/seed-info.json")
+            [ -n "$uuid" ] && [ -n "$gib" ] && [ -f "$os_image" ] || { echo "::error::Invalid seed metadata"; cat "$RUNNER_TEMP/seed-info.json"; exit 1; }
+            python3 - "$RUNNER_TEMP/account.json" <<'PY'
+          import json, os, sys
+          user = os.environ.get('LAB_USER') or 'unixnu'
+          password = os.environ.get('LAB_PASSWORD') or 'password'
+          with open(sys.argv[1], 'w') as f:
+              json.dump({'name': user, 'password': password}, f)
+          PY
+            chmod 600 "$RUNNER_TEMP/account.json"
+            sudo -n python3 scripts/make-macos-data-seed.py "$os_image" "$SEED_PATH" \
+              --gib "$gib" --skip-setup --user-stdin --auto-login --volume-uuid "$uuid" \
+              < "$RUNNER_TEMP/account.json"
+            rm -f "$RUNNER_TEMP/account.json"
+            sudo -n chown "$(id -u):$(id -g)" "$SEED_PATH"
+          fi
+          [ -s "$SEED_PATH" ] || { echo "::error::Data seed missing"; exit 1; }
+          chmod 0644 "$SEED_PATH"
+          ls -lh "$SEED_PATH"
+          echo "seed_path=$SEED_PATH" >> "$GITHUB_OUTPUT"
+          echo "SEED_PATH=$SEED_PATH" >> "$GITHUB_ENV"
+
+      - name: Save Data seed to cache immediately
+        if: ${{ !inputs.preflight_only && steps.seed.outcome == 'success' && steps.seed_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/iceland-seed/data.dbr
+          key: opd2513-16g-data-seed-200g-0D5A03BA-A045-4978-B6C0-F38FEBD8EC96-v1
+
+      - name: Write unixnu.local.toml
+        if: ${{ !inputs.preflight_only }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          core = Path(os.environ['CORE_DIR'])
+          cfg = {
+              'device': os.environ['BOARD_DIR'],
+              'uefi': os.environ['UEFI_DIR'],
+              'data_ramdisk': os.environ['SEED_PATH'],
+              'target': 'DEBUG',
+          }
+          lines = ['[build]'] + [f'{k} = {json.dumps(v)}' for k, v in cfg.items()]
+          (core / 'unixnu.local.toml').write_text('\n'.join(lines) + '\n')
+          PY
+
+      - name: Build kernel, package, UEFI firmware, payload, and boot.img
+        if: ${{ !inputs.preflight_only }}
+        id: release
+        working-directory: ${{ runner.temp }}/iceland-ws/checkouts/UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID || '25130001' }}
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig iceland_macos_defconfig -D "$BOARD_DIR" --target DEBUG
+          ./unixnu ipsw fetch -D "$BOARD_DIR" --target DEBUG
+          ./unixnu build kernel package firmware payload -D "$BOARD_DIR" --uefi "$UEFI_DIR" \
+            --data-ramdisk "$SEED_PATH" --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID" --target DEBUG
+          ./unixnu bootimg -D "$BOARD_DIR" --uefi "$UEFI_DIR" --target DEBUG
+
+          python3 - "$BOARD_DIR" <<'PY'
+          import os, sys
+          sys.path.insert(0, os.path.join(os.environ['CORE_DIR'], 'scripts'))
+          from unixnu import feeds, patches, pipeline
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['status', '-D', sys.argv[1], '--json']))
+          modules = feeds.resolve(ctx)
+          if ctx.soc:
+              modules[('soc', ctx.soc.name)] = ctx.soc
+          order = patches.plan(ctx, modules)
+          files = pipeline.outputs(ctx)
+          manifest = pipeline.write_manifest(ctx, modules, order, files)
+          pipeline.verify(ctx, files, manifest)
+          print(f'verified manifest: {manifest}')
+          PY
+          df -h "$CORE_DIR"
+
+      - name: Pack OnePlus ABL v4 embedded-FAT boot image
+        if: ${{ !inputs.preflight_only && steps.release.outcome == 'success' }}
+        id: embedded_boot
+        working-directory: ${{ runner.temp }}/iceland-ws/checkouts/UniXNU
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/embedded-boot/boot-opd2513-embedded.img"
+          python3 "$BOARD_DIR/scripts/pack-opd2513-bootimg.py" \
+            --core "$CORE_DIR" --uefi "$UEFI_DIR" --board "$BOARD_DIR" --output "$out"
+          ls -lh "$RUNNER_TEMP/embedded-boot/"
+
+      - name: Build userdata (optional CI fallback)
+        if: ${{ !inputs.preflight_only && inputs.build_userdata }}
+        id: userdata
+        working-directory: ${{ runner.temp }}/iceland-ws/checkouts/UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./unixnu build userdata -D "$BOARD_DIR" --target DEBUG
+          df -h "$CORE_DIR"
+
+      - name: Stage artifacts and redacted logs
+        if: always() && steps.layout.outcome == 'success'
+        env:
+          SEED_PATH: ${{ steps.seed.outputs.seed_path }}
+          LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, re, shutil, subprocess, sys
+          from pathlib import Path
+          core = Path(os.environ['CORE_DIR'])
+          sys.path.insert(0, str(core / 'scripts'))
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu import payload, pipeline, userdata
+
+          ctx = Context(parser().parse_args(['status', '-D', os.environ['BOARD_DIR'], '--json']))
+          stage = Path(os.environ['RUNNER_TEMP']) / 'dist-images'
+          logs_dir = Path(os.environ['RUNNER_TEMP']) / 'dist-logs'
+          shutil.rmtree(stage, ignore_errors=True)
+          shutil.rmtree(logs_dir, ignore_errors=True)
+          stage.mkdir(parents=True)
+          logs_dir.mkdir(parents=True)
+
+          candidates = [
+              pipeline.outputs(ctx)['boot.img'],
+              pipeline.outputs(ctx)['payload.img'],
+              pipeline.outputs(ctx)['kernel.macho'],
+              ctx.work / 'package.manifest.json',
+              payload.paths(ctx)[2],
+              ctx.work / 'runtime/inputs.json',
+              ctx.work / 'runtime/generated.json',
+          ]
+          ud_img, ud_json = userdata.paths(ctx)[1], userdata.paths(ctx)[2]
+          candidates.append(ud_json)
+          copied = []
+          for p in candidates:
+              if p.is_file() and p.stat().st_size < 8 * 1024**3:
+                  shutil.copyfile(p, stage / p.name)
+                  copied.append(p.name)
+          seed_p = Path(os.environ['RUNNER_TEMP']) / 'iceland-seed/data.dbr'
+          if seed_p.is_file() and seed_p.stat().st_size < 1024**3:
+              shutil.copyfile(seed_p, stage / 'data-seed.dbr')
+              copied.append('data-seed.dbr')
+          extra = Path(os.environ['RUNNER_TEMP']) / 'embedded-boot'
+          if extra.is_dir():
+              for f in extra.iterdir():
+                  if f.is_file():
+                      shutil.copyfile(f, stage / f.name)
+                      copied.append(f.name)
+          (stage / 'COLLECTED-FILES.txt').write_text('\n'.join(copied) + '\n')
+          (stage / 'READ-ME-BEFORE-FLASHING.txt').write_text(
+              'OPD2513 16GB+512GB (owner active Android slot is _a, boot_a LBA 120102..144677).\n'
+              'NEVER flash slot _b or run "fastboot flash userdata userdata-root.img"!\n'
+              'userdata-root.img (SHNGROOT) goes ONLY to GPT partition labeled "unixnu".\n'
+              'Test first via non-destructive: fastboot boot boot.img\n'
+              'If Android 16 ABL drops the ramdisk: fastboot boot boot-opd2513-embedded.img\n'
+          )
+
+          if ud_img.is_file():
+              ud_out = Path(os.environ['RUNNER_TEMP']) / 'dist-userdata'
+              ud_out.mkdir(parents=True, exist_ok=True)
+              zst = ud_out / 'userdata-root.img.zst'
+              subprocess.run(['zstd', '-T0', '-10', '-f', str(ud_img), '-o', str(zst)], check=True)
+              if zst.is_file() and zst.stat().st_size > 0:
+                  ud_img.unlink()
+              subprocess.run(['bash', '-c', f'cd "{ud_out}" && split -b 4000m -d "{zst.name}" userdata-root.img.zst.part-'], check=True)
+              zst.unlink()
+              if ud_json.is_file():
+                  shutil.copyfile(ud_json, ud_out / 'userdata-root.json')
+              files = sorted(p for p in ud_out.iterdir() if p.is_file() and p.name != 'SHA256SUMS.txt')
+              (ud_out / 'SHA256SUMS.txt').write_text('\n'.join(f'{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}' for f in files) + '\n')
+
+          secret_values = [s for s in [os.environ.get('UNIXNU_UNIQUE_CHIP_ID', ''), os.environ.get('LAB_PASSWORD', '')] if len(s) >= 6]
+          if ctx.logs.is_dir():
+              for p in sorted(ctx.logs.glob('*.log')):
+                  data = p.read_bytes()
+                  if b'\0' in data:
+                      continue
+                  text = data.decode('utf-8', 'replace')
+                  for s in secret_values:
+                      text = text.replace(s, '***')
+                  text = re.sub(r'https?://[^\s"\']*[?&](?:token|sig|signature|key|X-Amz-Signature)=[^\s"\']*', '***', text, flags=re.I)
+                  (logs_dir / p.name).write_text(text)
+          print('staged:', copied)
+          PY
+
+      - name: Upload images and manifests
+        if: always() && steps.layout.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2513-16g-images-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dist-images/*
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload compressed userdata parts
+        if: always() && inputs.build_userdata
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2513-16g-userdata-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dist-userdata/*
+          if-no-files-found: warn
+          retention-days: 5
+
+      - name: Upload redacted build logs
+        if: always() && steps.layout.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: opd2513-16g-logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dist-logs/*.log
+          if-no-files-found: warn
+          retention-days: 7

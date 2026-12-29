@@ -1,0 +1,7 @@
+# SoC patch paths for xnu-12377, one per line in application order.
+# Sibling order: sheng-platform-power.patch supplies the #if XNU_SHENG_PMGR guarded bsd_init hook
+# context expected by upstream zzz-boot-progress.patch (XNU_SHENG_PMGR stays disabled; SM8850 power
+# management uses the board's own drivers, not SM8550 sheng_pmgr_run).
+# native-smp-secondary.patch is intentionally omitted: the pinned UniXNU core arch series already
+# includes arm64-aff2-mpidr-and-16cpus.patch (24-bit MPIDR Aff0..Aff2 mask + MAX_CPUS 16).
+sheng-platform-power.patch
