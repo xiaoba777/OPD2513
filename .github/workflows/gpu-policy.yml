@@ -1,0 +1,22 @@
+name: GPU policy and PadMonitor
+
+on:
+  push:
+    branches: [main]
+    paths: ['package/adreno840/**', 'package/dp/NativeLegacyDisplay.cpp', 'package/power/**', 'tools/PadMonitor/**', 'tools/PadAudio/PadAudioConfig.h', 'tests/GpuPolicyTest.cpp', 'scripts/test-gpu-policy.sh', '.github/workflows/gpu-policy.yml']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise GPU policy and link the controller without device firmware
+        run: bash scripts/test-gpu-policy.sh

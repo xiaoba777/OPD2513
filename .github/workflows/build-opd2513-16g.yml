@@ -54,10 +54,10 @@ on:
         default: "iceland/a840-main"
         type: string
       enable_native_metal:
-        description: Build arm64e NativeAdrenoMetal.bundle for GPU acceleration (keep false for first bring-up build)
+        description: Build arm64e NativeAdrenoMetal.bundle for GPU acceleration (disable for bring-up diagnostics)
         required: true
         type: boolean
-        default: false
+        default: true
       build_userdata:
         description: Also build SHNGROOT userdata-root.img (large download; uploaded zstd-compressed in 4 GiB parts)
         required: true

@@ -1,4 +1,4 @@
-# UniXNU-iceland
+# OPD2513 · UniXNU-iceland
 
 <p align="center">
   <a href="#简体中文"><b>简体中文</b></a> &nbsp;|&nbsp; <a href="#english"><b>English</b></a>
@@ -7,6 +7,18 @@
 ---
 
 ## 简体中文
+
+### 日用调频版本
+
+这个分支基于 [opd2513-unixnu-build 的 9e96539](https://github.com/xiaoba777/opd2513-unixnu-build/commit/9e965397638472ecef25e56156c2ad26e908186c)。历史启动日志对应早期构建。新版调频策略已通过主机模拟，仍需 OPD2513 真机验证。
+
+- **刷新率**随用户设置保留。切换性能模式、插拔电源都不会强制改为 144 Hz。启动保持原有面板时序。首次打开 PadMonitor 时，若内屏为 120 Hz 主屏且没有保存的模式或刷新率，控制台会尝试设置为 90 Hz。
+- **调频**使用内屏实际刷新率、DPU 显示确认、等待 GPU 完成的时间和忙碌计数器。PadMonitor 可查看当前频率、允许上限和内屏刷新率。切换性能模式会恢复温控保护，极致模式也不会自动解锁。
+- **本地测试**运行 `bash scripts/test-gpu-policy.sh`。Linux 和 macOS 均可运行 C++ 测试，macOS 还会编译并链接 PadMonitor。GitHub Actions 的 `GPU policy and PadMonitor` 无需固件密钥。
+- **完整镜像**使用手动工作流 `Build OPD2513 16G+512G`，NativeMetal 默认开启。新仓库须单独配置只读固件密钥 `FIRMWARE_DEPLOY_KEY`，并核对设备的 `UNIXNU_UNIQUE_CHIP_ID`。不要把固件或密钥提交到源码仓库。
+
+[调频策略、回归方法和实机验收清单](docs/gpu-daily.md)
+
 
 **一加平板 3 Pro（OnePlus Pad 3 Pro，`OPD2513` / `OP6547L1`）** 的纯源码 UniXNU Format 2 设备仓库，硬件平台为高通 **SM8850P（第五代骁龙 8 至尊版 / Snapdragon 8 Elite Gen 5）**、16 GB LPDDR5X 内存（配合 `uefi-iceland` 完整内存映射与 `vm16k` 补丁，macOS 可用约 `15 GiB`）、13.2 英寸 3392×2400 **60 / 90 / 120 / 144 Hz** 双 DSI 屏幕、UFS 4.1 与 Adreno 840 GPU，目标系统为 **macOS 27.3（`26C5035r`，`arm64e`）**。
 

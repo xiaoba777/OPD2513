@@ -766,9 +766,9 @@ void cpufreqWorker(void *arg, wait_result_t) {
             int32_t effTooHot = kTooHotDeci;
             int32_t effHot    = kHotDeci;
             int32_t effCool   = kCoolDeci;
-            if (thUnlock || pMode >= 3u) {
+            if (thUnlock) {
                 effEmerg = 1045; effTooHot = 1040; effHot = 1035; effCool = 1010;
-            } else if (pMode == 2u) {
+            } else if (pMode >= 2u) {
                 effEmerg = 1040; effTooHot = 1010; effHot = 980; effCool = 930;
             } else if (pMode == 0u) {
                 effEmerg = 1020; effTooHot = 920; effHot = 860; effCool = 800;
@@ -787,15 +787,15 @@ void cpufreqWorker(void *arg, wait_result_t) {
                         hotHoldUntilNs[d] = tNs + 4000000000ULL;
                         if (cap > battEmergMinIdx[d]) cap = battEmergMinIdx[d];
                     } else if (temp[d] >= effEmerg) {
-                        hotHoldUntilNs[d] = tNs + ((thUnlock || pMode >= 3u) ? 500000000ULL : 2000000000ULL);
+                        hotHoldUntilNs[d] = tNs + (thUnlock ? 500000000ULL : 2000000000ULL);
                         if (cap > emergMinIdx[d]) {
-                            const uint32_t stepDown = (thUnlock || pMode >= 3u) ? 2u : 4u;
+                            const uint32_t stepDown = thUnlock ? 2u : 4u;
                             cap = (cap > emergMinIdx[d] + stepDown) ? (cap - stepDown) : emergMinIdx[d];
                         }
                     } else if (temp[d] >= effTooHot || battT >= 425) {
-                        hotHoldUntilNs[d] = tNs + ((thUnlock || pMode >= 3u) ? 500000000ULL : 1000000000ULL);
+                        hotHoldUntilNs[d] = tNs + (thUnlock ? 500000000ULL : 1000000000ULL);
                         if (cap > severeFloor) {
-                            const uint32_t stepDown = (thUnlock || pMode >= 3u) ? 1u : 2u;
+                            const uint32_t stepDown = thUnlock ? 1u : 2u;
                             cap = (cap > severeFloor + stepDown) ? (cap - stepDown) : severeFloor;
                         } else if (allowClimb && cap < severeFloor) {
                             cap = (cap + 1u <= severeFloor) ? (cap + 1u) : severeFloor;
@@ -808,12 +808,12 @@ void cpufreqWorker(void *arg, wait_result_t) {
                         }
                     } else if (allowClimb && temp[d] <= effCool && battT < 405 && cap < bootCapIdx[d]) {
                         const uint32_t maxRecov = holdActive ? floorIdx[d] : bootCapIdx[d];
-                        const uint32_t climbStep = (thUnlock || pMode >= 3u) ? 4u : 2u;
+                        const uint32_t climbStep = thUnlock ? 4u : 2u;
                         if (cap < maxRecov) {
                             cap = (cap + climbStep <= maxRecov) ? (cap + climbStep) : maxRecov;
                         }
                     } else if (allowClimb && cap < floorIdx[d] && battT < 425) {
-                        const uint32_t climbStep = (thUnlock || pMode >= 3u) ? 4u : 2u;
+                        const uint32_t climbStep = thUnlock ? 4u : 2u;
                         cap = (cap + climbStep <= floorIdx[d]) ? (cap + climbStep) : floorIdx[d];
                     }
                     if (cap != thermalCapIdx[d]) {
