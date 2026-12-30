@@ -4,6 +4,7 @@
 // On a desktop it is an input method of the palette kind as well, which works beside the user's own and hears whenever the focus
 // enters or leaves a client. Whether there is a real keyboard, or a locked screen, is opd2513-osk's business: it sets the mode.
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <InputMethodKit/InputMethodKit.h>
 #import <IOKit/hid/IOHIDKeys.h>
@@ -12,14 +13,266 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <notify.h>
 #include "OskPolicy.h"
 #include "TouchKeys.h"
 
 // From one field to the next the focus leaves and enters, up to 0.26 s apart on this tablet: the keyboard waits that long to lower.
 static const NSTimeInterval kNextField = 0.3;
+// Debounce focus-enter rise so transient activate->deactivate flashes from button clicks never pop the keyboard.
+static const NSTimeInterval kRiseDebounce = 0.12;
+// Tap-to-focus correlation windows and drag threshold so passive focus and scroll gestures never pop the keyboard.
+static const CFTimeInterval kTapFocusWindow = 0.75;
+static const CFTimeInterval kDirectTapFallbackWindow = 0.45;
+static const CFTimeInterval kClickTouchRaceTolerance = 0.08;
+static const CGFloat kWindowChromeHeight = 56.0;
+static const CGFloat kDragThreshold = 14.0;
 // The system ignores a caps lock shorter than 75 ms (IOHIDFamily IOHIDKeyboardFilter.mm, kCapsLockDelayMS).
 static const NSTimeInterval kCapsLockHold = 0.1;
+static const CGFloat kBarHeight = 32.0;
+static const CGFloat kCornerRadius = 12.0;
+static const CGFloat kMinWholeWidth = 480.0;
+static const CGFloat kMinKeyHeight = 170.0;
+
+static BOOL cycleKeyboardInputSource(void) {
+    CFDictionaryRef filter = (__bridge CFDictionaryRef)@{
+        (__bridge id)kTISPropertyInputSourceCategory: (__bridge id)kTISCategoryKeyboardInputSource,
+        (__bridge id)kTISPropertyInputSourceIsEnabled: @YES,
+        (__bridge id)kTISPropertyInputSourceIsSelectCapable: @YES,
+    };
+    NSArray *raw = CFBridgingRelease(TISCreateInputSourceList(filter, false));
+    NSMutableArray *sources = [NSMutableArray arrayWithCapacity:raw.count];
+    for (id item in raw) {
+        TISInputSourceRef src = (__bridge TISInputSourceRef)item;
+        CFTypeRef bidObj = TISGetInputSourceProperty(src, kTISPropertyBundleID);
+        if (bidObj && CFGetTypeID(bidObj) == CFStringGetTypeID() &&
+            [(__bridge NSString *)bidObj isEqualToString:@TOUCH_KEYBOARD_ID]) {
+            continue;
+        }
+        [sources addObject:item];
+    }
+    if (sources.count < 2) return NO;
+
+    NSString *curId = nil;
+    TISInputSourceRef cur = TISCopyCurrentKeyboardInputSource();
+    if (cur) {
+        CFTypeRef idObj = TISGetInputSourceProperty(cur, kTISPropertyInputSourceID);
+        if (idObj && CFGetTypeID(idObj) == CFStringGetTypeID()) {
+            curId = [(__bridge NSString *)idObj copy];
+        }
+        CFRelease(cur);
+    }
+
+    NSUInteger curIdx = NSNotFound;
+    if (curId) {
+        for (NSUInteger i = 0; i < sources.count; ++i) {
+            TISInputSourceRef src = (__bridge TISInputSourceRef)sources[i];
+            CFTypeRef idObj = TISGetInputSourceProperty(src, kTISPropertyInputSourceID);
+            if (idObj && CFGetTypeID(idObj) == CFStringGetTypeID() &&
+                [(__bridge NSString *)idObj isEqualToString:curId]) {
+                curIdx = i;
+                break;
+            }
+        }
+    }
+    const NSUInteger nextIdx = (curIdx == NSNotFound) ? 0 : ((curIdx + 1) % sources.count);
+    TISInputSourceRef nextSrc = (__bridge TISInputSourceRef)sources[nextIdx];
+    return TISSelectInputSource(nextSrc) == noErr;
+}
+
+static NSString *currentInputSourceBadge(void) {
+    TISInputSourceRef cur = TISCopyCurrentKeyboardInputSource();
+    if (!cur) return @"输入";
+    NSString *srcId = nil;
+    NSString *locName = nil;
+    CFTypeRef idObj = TISGetInputSourceProperty(cur, kTISPropertyInputSourceID);
+    if (idObj && CFGetTypeID(idObj) == CFStringGetTypeID()) {
+        srcId = [(__bridge NSString *)idObj copy];
+    }
+    CFTypeRef nameObj = TISGetInputSourceProperty(cur, kTISPropertyLocalizedName);
+    if (nameObj && CFGetTypeID(nameObj) == CFStringGetTypeID()) {
+        locName = [(__bridge NSString *)nameObj copy];
+    }
+    CFRelease(cur);
+
+    if (srcId) {
+        for (NSString *tok in @[@"SCIM", @"Pinyin", @"Wubi", @"Shuangpin", @"Cangjie", @"Zhuyin", @"TCIM"]) {
+            if ([srcId rangeOfString:tok options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                return @"中";
+            }
+        }
+        for (NSString *tok in @[@"ABC", @".US", @"British", @"English"]) {
+            if ([srcId rangeOfString:tok options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                return @"EN";
+            }
+        }
+    }
+    if (locName.length > 0) {
+        const NSUInteger maxLen = locName.length > 3 ? 3 : locName.length;
+        const NSRange range = [locName rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, maxLen)];
+        return [locName substringWithRange:range];
+    }
+    return @"输入";
+}
+
+static AXUIElementRef copyFocusedAxElement(void) {
+    AXUIElementRef sys = AXUIElementCreateSystemWide();
+    if (!sys) return NULL;
+    CFTypeRef focused = NULL;
+    const AXError err = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &focused);
+    CFRelease(sys);
+    if (err != kAXErrorSuccess || !focused) return NULL;
+    if (CFGetTypeID(focused) != AXUIElementGetTypeID()) {
+        CFRelease(focused);
+        return NULL;
+    }
+    return (AXUIElementRef)focused;
+}
+
+static BOOL elementBlocksOsk(AXUIElementRef el) {
+    if (!el) return NO;
+    CFTypeRef roleObj = NULL;
+    BOOL blocks = NO;
+    if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &roleObj) == kAXErrorSuccess && roleObj) {
+        if (CFGetTypeID(roleObj) == CFStringGetTypeID()) {
+            NSString *role = (__bridge NSString *)roleObj;
+            static NSSet<NSString *> *kBlockedRoles;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                kBlockedRoles = [NSSet setWithArray:@[
+                    @"AXButton", @"AXCheckBox", @"AXRadioButton", @"AXPopUpButton",
+                    @"AXMenuButton", @"AXMenuItem", @"AXMenuBarItem", @"AXDockItem",
+                    @"AXDisclosureTriangle", @"AXSlider",
+                    @"AXIncrementor", @"AXTabGroup", @"AXTab", @"AXToolbar", @"AXScrollBar",
+                    @"AXLink", @"AXImage", @"AXCloseButton", @"AXZoomButton", @"AXMinimizeButton"
+                ]];
+            });
+            blocks = [kBlockedRoles containsObject:role];
+        }
+        CFRelease(roleObj);
+    }
+    return blocks;
+}
+
+static BOOL elementIsDiscreteTextRole(AXUIElementRef el) {
+    if (!el) return NO;
+    CFTypeRef roleObj = NULL;
+    BOOL isDiscrete = NO;
+    if (AXUIElementCopyAttributeValue(el, kAXRoleAttribute, &roleObj) == kAXErrorSuccess && roleObj) {
+        if (CFGetTypeID(roleObj) == CFStringGetTypeID()) {
+            NSString *role = (__bridge NSString *)roleObj;
+            isDiscrete = [role isEqualToString:@"AXTextField"] ||
+                         [role isEqualToString:@"AXTextArea"] ||
+                         [role isEqualToString:@"AXComboBox"] ||
+                         [role isEqualToString:@"AXSearchField"];
+        }
+        CFRelease(roleObj);
+    }
+    return isDiscrete;
+}
+
+static BOOL elementIsTextInput(AXUIElementRef el) {
+    if (!el || elementBlocksOsk(el)) return NO;
+    if (elementIsDiscreteTextRole(el)) return YES;
+    BOOL isText = NO;
+    CFTypeRef editableObj = NULL;
+    if (AXUIElementCopyAttributeValue(el, CFSTR("AXEditable"), &editableObj) == kAXErrorSuccess && editableObj) {
+        if (CFGetTypeID(editableObj) == CFBooleanGetTypeID()) {
+            isText = CFBooleanGetValue((CFBooleanRef)editableObj);
+        }
+        CFRelease(editableObj);
+    }
+    if (!isText) {
+        CFTypeRef rangeObj = NULL;
+        if (AXUIElementCopyAttributeValue(el, kAXSelectedTextRangeAttribute, &rangeObj) == kAXErrorSuccess && rangeObj) {
+            isText = YES;
+            CFRelease(rangeObj);
+        }
+    }
+    return isText;
+}
+
+static BOOL copyElementFrame(AXUIElementRef el, CGRect *outRect) {
+    if (!el || !outRect) return NO;
+    CFTypeRef posVal = NULL, sizeVal = NULL;
+    BOOL ok = NO;
+    if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &posVal) == kAXErrorSuccess && posVal &&
+        AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizeVal) == kAXErrorSuccess && sizeVal) {
+        CGPoint pos = CGPointZero;
+        CGSize sz = CGSizeZero;
+        if (CFGetTypeID(posVal) == AXValueGetTypeID() && CFGetTypeID(sizeVal) == AXValueGetTypeID() &&
+            AXValueGetValue((AXValueRef)posVal, kAXValueCGPointType, &pos) &&
+            AXValueGetValue((AXValueRef)sizeVal, kAXValueCGSizeType, &sz) &&
+            sz.width > 0.0 && sz.height > 0.0) {
+            *outRect = CGRectMake(pos.x, pos.y, sz.width, sz.height);
+            ok = YES;
+        }
+    }
+    if (posVal) CFRelease(posVal);
+    if (sizeVal) CFRelease(sizeVal);
+    return ok;
+}
+
+static BOOL copyFrontWindowFrame(pid_t pid, CGRect *outRect) {
+    if (pid <= 0 || !outRect) return NO;
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return NO;
+    CFTypeRef win = NULL;
+    AXError err = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &win);
+    if (err != kAXErrorSuccess || !win) {
+        if (win) { CFRelease(win); win = NULL; }
+        err = AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute, &win);
+    }
+    CFRelease(app);
+    if (err != kAXErrorSuccess || !win) {
+        if (win) CFRelease(win);
+        return NO;
+    }
+    BOOL ok = NO;
+    if (CFGetTypeID(win) == AXUIElementGetTypeID()) {
+        ok = copyElementFrame((AXUIElementRef)win, outRect);
+    }
+    CFRelease(win);
+    return ok;
+}
+
+static BOOL isValidCaretRect(NSRect r) {
+    return isfinite(r.origin.x) && isfinite(r.origin.y) &&
+           isfinite(r.size.width) && isfinite(r.size.height) &&
+           r.size.height >= 2.0 && r.size.height <= 400.0 &&
+           (r.origin.x != 0.0 || r.origin.y != 0.0 || r.size.width > 0.0);
+}
+
+static NSRect queryClientCaretRect(id<IMKTextInput> client) {
+    if (!client) return NSZeroRect;
+    const NSRange sel = client.selectedRange;
+    const NSUInteger idx = (sel.location != NSNotFound) ? sel.location : 0;
+    id clientObj = (id)client;
+    if ([clientObj respondsToSelector:@selector(firstRectForCharacterRange:actualRange:)]) {
+        const NSRect r = [(id<NSTextInputClient>)clientObj firstRectForCharacterRange:NSMakeRange(idx, 0) actualRange:NULL];
+        if (isValidCaretRect(r)) return r;
+    }
+    NSRect lineRect = NSZeroRect;
+    [client attributesForCharacterIndex:idx lineHeightRectangle:&lineRect];
+    return isValidCaretRect(lineRect) ? lineRect : NSZeroRect;
+}
+
+static CGPoint appKitPointToQuartz(NSPoint pt) {
+    NSScreen *primary = NSScreen.screens.firstObject;
+    const CGFloat h = primary ? primary.frame.size.height : 0.0;
+    return CGPointMake(pt.x, h - pt.y);
+}
+
+static AXUIElementRef copyAxElementAtQuartzPoint(CGPoint qPt) {
+    AXUIElementRef sys = AXUIElementCreateSystemWide();
+    if (!sys) return NULL;
+    AXUIElementRef hit = NULL;
+    const AXError err = AXUIElementCopyElementAtPosition(sys, (float)qPt.x, (float)qPt.y, &hit);
+    CFRelease(sys);
+    if (err != kAXErrorSuccess || !hit) return NULL;
+    return hit;
+}
 
 @interface NSEvent (OpdTouchKeyboard)
 // Tells when a finger comes down in another process.
@@ -80,6 +333,17 @@ static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
     return legends;
 }
 
+typedef NS_ENUM(NSInteger, BarAction) {
+    BarActionNone = 0,
+    BarActionGrip,
+    BarActionInputSource,
+    BarActionShrink,
+    BarActionGrow,
+    BarActionSplit,
+    BarActionResetPos,
+    BarActionHide,
+};
+
 @interface KeyView : NSView
 @property TouchPart part;
 - (void)touches:(NSEvent *)event;
@@ -89,6 +353,17 @@ static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
 @interface KeyTouches : NSGestureRecognizer
 @end
 
+@interface KeyboardBarView : NSView
+@property NSUInteger panelIndex;
+@property BOOL halves;
+@property (nonatomic, copy) NSString *inputBadge;
+@property unsigned scaleIndex;
+- (void)touches:(NSEvent *)event;
+@end
+
+@interface BarTouches : NSGestureRecognizer
+@end
+
 @interface Keyboard : NSObject <CAAnimationDelegate>
 - (void)press:(unsigned)key at:(NSTimeInterval)time;
 - (void)lift:(unsigned)key at:(NSTimeInterval)time;
@@ -96,6 +371,14 @@ static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
 - (void)leave:(id)controller;
 - (BOOL)isOn:(unsigned)key;
 - (NSString *)legend:(unsigned)key;
+- (void)switchInputSource;
+- (void)stepScale:(int)delta;
+- (void)toggleSplit;
+- (void)hideKeyboard;
+- (void)resetPosition;
+- (void)dragPanel:(NSUInteger)panelIndex fromOrigin:(NSPoint)startOrigin byDelta:(NSPoint)delta;
+- (void)savePosition;
+- (BOOL)allowsDrag;
 @end
 
 static Keyboard *keyboard;
@@ -230,27 +513,336 @@ static Keyboard *keyboard;
 }
 @end
 
+@implementation BarTouches
+- (void)touchesBeganWithEvent:(NSEvent *)event {
+    [(KeyboardBarView *)self.view touches:event];
+    if (self.state == NSGestureRecognizerStatePossible) self.state = NSGestureRecognizerStateBegan;
+}
+
+- (void)touchesMovedWithEvent:(NSEvent *)event {
+    [(KeyboardBarView *)self.view touches:event];
+    if (self.state == NSGestureRecognizerStateBegan) self.state = NSGestureRecognizerStateChanged;
+}
+
+- (void)touchesEndedWithEvent:(NSEvent *)event {
+    [(KeyboardBarView *)self.view touches:event];
+    if (![event touchesMatchingPhase:NSTouchPhaseTouching inView:self.view].count) self.state = NSGestureRecognizerStateEnded;
+}
+
+- (void)touchesCancelledWithEvent:(NSEvent *)event {
+    [self touchesEndedWithEvent:event];
+}
+@end
+
+typedef struct {
+    NSRect rect;
+    BarAction action;
+} BarHitItem;
+
+@implementation KeyboardBarView {
+    id activeTouch;
+    NSEvent *seen;
+    BarAction downAction;
+    BOOL dragging;
+    NSPoint dragStartScreenPt;
+    NSPoint dragStartOrigin;
+    NSTimeInterval lastGripTapAt;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    self.wantsLayer = YES;
+    BarTouches *touches = [[BarTouches alloc] initWithTarget:nil action:nil];
+    touches.allowedTouchTypes = NSTouchTypeMaskDirect;
+    [self addGestureRecognizer:touches];
+    return self;
+}
+
+- (BOOL)isFlipped {
+    return NO;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    (void)event;
+    return YES;
+}
+
+- (unsigned)layoutButtons:(BarHitItem *)items maxItems:(unsigned)maxItems outGripRect:(NSRect *)outGrip {
+    const CGFloat w = self.bounds.size.width;
+    const CGFloat h = self.bounds.size.height;
+    const CGFloat padX = 6.0;
+    const CGFloat gap = 4.0;
+    const CGFloat btnY = 4.0;
+    const CGFloat btnH = h - 8.0;
+    unsigned n = 0;
+    CGFloat leftEdge = padX;
+    CGFloat rightEdge = w - padX;
+
+    if (!self.halves) {
+        if (n < maxItems) {
+            items[n++] = (BarHitItem){NSMakeRect(leftEdge, btnY, 64.0, btnH), BarActionInputSource};
+            leftEdge += 64.0 + gap;
+        }
+        const struct { BarAction action; CGFloat bw; } rights[] = {
+            {BarActionHide, 42.0},
+            {BarActionResetPos, 42.0},
+            {BarActionSplit, 52.0},
+            {BarActionGrow, 40.0},
+            {BarActionShrink, 40.0},
+        };
+        for (size_t i = 0; i < sizeof(rights) / sizeof(rights[0]) && n < maxItems; ++i) {
+            rightEdge -= rights[i].bw;
+            items[n++] = (BarHitItem){NSMakeRect(rightEdge, btnY, rights[i].bw, btnH), rights[i].action};
+            rightEdge -= gap;
+        }
+    } else if (self.panelIndex == 0) {
+        if (n < maxItems) {
+            items[n++] = (BarHitItem){NSMakeRect(leftEdge, btnY, 62.0, btnH), BarActionInputSource};
+            leftEdge += 62.0 + gap;
+        }
+        const struct { BarAction action; CGFloat bw; } rights[] = {
+            {BarActionGrow, 38.0},
+            {BarActionShrink, 38.0},
+        };
+        for (size_t i = 0; i < sizeof(rights) / sizeof(rights[0]) && n < maxItems; ++i) {
+            rightEdge -= rights[i].bw;
+            items[n++] = (BarHitItem){NSMakeRect(rightEdge, btnY, rights[i].bw, btnH), rights[i].action};
+            rightEdge -= gap;
+        }
+    } else {
+        if (n < maxItems) {
+            items[n++] = (BarHitItem){NSMakeRect(leftEdge, btnY, 40.0, btnH), BarActionResetPos};
+            leftEdge += 40.0 + gap;
+        }
+        const struct { BarAction action; CGFloat bw; } rights[] = {
+            {BarActionHide, 40.0},
+            {BarActionSplit, 52.0},
+        };
+        for (size_t i = 0; i < sizeof(rights) / sizeof(rights[0]) && n < maxItems; ++i) {
+            rightEdge -= rights[i].bw;
+            items[n++] = (BarHitItem){NSMakeRect(rightEdge, btnY, rights[i].bw, btnH), rights[i].action};
+            rightEdge -= gap;
+        }
+    }
+
+    const CGFloat gripW = rightEdge > leftEdge ? (rightEdge - leftEdge) : 0.0;
+    if (outGrip) *outGrip = NSMakeRect(leftEdge, 0.0, gripW, h);
+    return n;
+}
+
+- (BarAction)hitTestAction:(NSPoint)localPt {
+    BarHitItem items[8];
+    NSRect grip = NSZeroRect;
+    const unsigned n = [self layoutButtons:items maxItems:8 outGripRect:&grip];
+    for (unsigned i = 0; i < n; ++i) {
+        if (NSPointInRect(localPt, items[i].rect)) return items[i].action;
+    }
+    if (NSPointInRect(localPt, grip)) return BarActionGrip;
+    return BarActionNone;
+}
+
+- (NSPoint)screenPointForLocal:(NSPoint)localPt {
+    const NSPoint inWin = [self convertPoint:localPt toView:nil];
+    const NSPoint winOrig = self.window.frame.origin;
+    return NSMakePoint(winOrig.x + inWin.x, winOrig.y + inWin.y);
+}
+
+- (void)beginAt:(NSPoint)localPt id:(id<NSCopying>)finger {
+    if (activeTouch) return;
+    activeTouch = finger;
+    downAction = [self hitTestAction:localPt];
+    dragging = NO;
+    if (downAction == BarActionGrip && [keyboard allowsDrag]) {
+        dragStartScreenPt = [self screenPointForLocal:localPt];
+        dragStartOrigin = self.window.frame.origin;
+    }
+    self.needsDisplay = YES;
+}
+
+- (void)moveAt:(NSPoint)localPt id:(id<NSCopying>)finger {
+    if (!activeTouch || ![activeTouch isEqual:finger]) return;
+    if (downAction != BarActionGrip || ![keyboard allowsDrag]) return;
+    const NSPoint screenPt = [self screenPointForLocal:localPt];
+    const NSPoint delta = NSMakePoint(screenPt.x - dragStartScreenPt.x, screenPt.y - dragStartScreenPt.y);
+    if (!dragging && (delta.x * delta.x + delta.y * delta.y) < 9.0) return;
+    dragging = YES;
+    [keyboard dragPanel:self.panelIndex fromOrigin:dragStartOrigin byDelta:delta];
+}
+
+- (void)endAt:(NSPoint)localPt id:(id<NSCopying>)finger at:(NSTimeInterval)time cancelled:(BOOL)cancelled {
+    if (!activeTouch || ![activeTouch isEqual:finger]) return;
+    const BarAction act = downAction;
+    const BOOL wasDragging = dragging;
+    activeTouch = nil;
+    downAction = BarActionNone;
+    dragging = NO;
+    self.needsDisplay = YES;
+    if (cancelled) {
+        if (wasDragging) [keyboard savePosition];
+        return;
+    }
+    if (act == BarActionGrip) {
+        if (wasDragging) {
+            [keyboard savePosition];
+        } else if ([keyboard allowsDrag]) {
+            if (lastGripTapAt > 0.0 && (time - lastGripTapAt) < 0.35) {
+                lastGripTapAt = 0.0;
+                [keyboard resetPosition];
+            } else {
+                lastGripTapAt = time;
+            }
+        }
+        return;
+    }
+    if (act != BarActionNone && [self hitTestAction:localPt] == act) {
+        switch (act) {
+            case BarActionInputSource: [keyboard switchInputSource]; break;
+            case BarActionShrink: [keyboard stepScale:-1]; break;
+            case BarActionGrow: [keyboard stepScale:1]; break;
+            case BarActionSplit: [keyboard toggleSplit]; break;
+            case BarActionResetPos: [keyboard resetPosition]; break;
+            case BarActionHide: [keyboard hideKeyboard]; break;
+            default: break;
+        }
+    }
+}
+
+- (void)touches:(NSEvent *)event {
+    if (event == seen) return;
+    seen = event;
+    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseBegan inView:self])
+        [self beginAt:[t locationInView:self] id:(id<NSCopying>)t.identity];
+    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseMoved inView:self])
+        [self moveAt:[t locationInView:self] id:(id<NSCopying>)t.identity];
+    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseEnded inView:self])
+        [self endAt:[t locationInView:self] id:(id<NSCopying>)t.identity at:event.timestamp cancelled:NO];
+    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseCancelled inView:self])
+        [self endAt:[t locationInView:self] id:(id<NSCopying>)t.identity at:event.timestamp cancelled:YES];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    [self beginAt:[self convertPoint:event.locationInWindow fromView:nil] id:@"mouse"];
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    [self moveAt:[self convertPoint:event.locationInWindow fromView:nil] id:@"mouse"];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    [self endAt:[self convertPoint:event.locationInWindow fromView:nil] id:@"mouse" at:event.timestamp cancelled:NO];
+}
+
+- (void)drawRect:(NSRect)dirty {
+    [NSColor.windowBackgroundColor setFill];
+    NSRectFill(dirty);
+
+    // Subtle hairline separator between control bar and key area.
+    [NSColor.separatorColor setFill];
+    NSRectFill(NSMakeRect(0.0, 0.0, self.bounds.size.width, 1.0));
+
+    BarHitItem items[8];
+    NSRect grip = NSZeroRect;
+    const unsigned n = [self layoutButtons:items maxItems:8 outGripRect:&grip];
+
+    // Center drag handle pill (visible when dragging is allowed on desktop).
+    if (grip.size.width >= 44.0) {
+        const CGFloat pillW = grip.size.width > 96.0 ? 56.0 : (grip.size.width - 16.0);
+        const CGFloat pillH = 5.0;
+        const NSRect pill = NSMakeRect(NSMidX(grip) - pillW * 0.5, NSMidY(grip) - pillH * 0.5, pillW, pillH);
+        [(dragging ? NSColor.controlAccentColor : NSColor.tertiaryLabelColor) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:2.5 yRadius:2.5] fill];
+    }
+
+    NSString *badge = self.inputBadge.length ? self.inputBadge : @"输入";
+    for (unsigned i = 0; i < n; ++i) {
+        const BarAction act = items[i].action;
+        const NSRect r = items[i].rect;
+        const BOOL enabled = !((act == BarActionShrink && self.scaleIndex == ERHAI_OSK_SCALE_COMPACT) ||
+                               (act == BarActionGrow && self.scaleIndex == ERHAI_OSK_SCALE_FULL));
+        const BOOL active = (downAction == act && enabled);
+        [active ? NSColor.controlAccentColor : NSColor.controlColor setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:r xRadius:6.0 yRadius:6.0] fill];
+
+        NSColor *ink = !enabled ? NSColor.disabledControlTextColor
+                                : (active ? NSColor.alternateSelectedControlTextColor : NSColor.controlTextColor);
+        if (act == BarActionInputSource) {
+            NSImageSymbolConfiguration *cfg = [[NSImageSymbolConfiguration configurationWithPointSize:12.0 weight:NSFontWeightMedium]
+                configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:ink]];
+            NSImage *globe = [[NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:nil]
+                imageWithSymbolConfiguration:cfg];
+            NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+                                    NSForegroundColorAttributeName: ink};
+            const NSSize txtSz = [badge sizeWithAttributes:attrs];
+            const CGFloat iconW = globe ? globe.size.width : 0.0;
+            const CGFloat totalW = iconW + 3.0 + txtSz.width;
+            const CGFloat startX = NSMidX(r) - totalW * 0.5;
+            if (globe) {
+                [globe drawInRect:NSMakeRect(startX, NSMidY(r) - globe.size.height * 0.5, globe.size.width, globe.size.height)
+                         fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+            }
+            [badge drawAtPoint:NSMakePoint(startX + iconW + 3.0, NSMidY(r) - txtSz.height * 0.5) withAttributes:attrs];
+        } else if (act == BarActionSplit) {
+            NSString *label = self.halves ? @"合并" : @"分体";
+            NSDictionary *attrs = @{NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+                                    NSForegroundColorAttributeName: ink};
+            const NSSize txtSz = [label sizeWithAttributes:attrs];
+            [label drawAtPoint:NSMakePoint(NSMidX(r) - txtSz.width * 0.5, NSMidY(r) - txtSz.height * 0.5) withAttributes:attrs];
+        } else {
+            NSString *symName = nil;
+            switch (act) {
+                case BarActionShrink: symName = @"minus"; break;
+                case BarActionGrow: symName = @"plus"; break;
+                case BarActionResetPos: symName = @"arrow.down.to.line"; break;
+                case BarActionHide: symName = @"keyboard.chevron.compact.down"; break;
+                default: break;
+            }
+            if (symName) {
+                NSImageSymbolConfiguration *cfg = [[NSImageSymbolConfiguration configurationWithPointSize:12.5 weight:NSFontWeightMedium]
+                    configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:ink]];
+                NSImage *img = [[NSImage imageWithSystemSymbolName:symName accessibilityDescription:nil]
+                    imageWithSymbolConfiguration:cfg];
+                if (img) {
+                    [img drawInRect:NSMakeRect(NSMidX(r) - img.size.width * 0.5, NSMidY(r) - img.size.height * 0.5,
+                                               img.size.width, img.size.height)
+                           fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+                }
+            }
+        }
+    }
+}
+@end
+
 @implementation Keyboard {
     IMKServer *server;
     IOHIDUserDeviceRef device;
-    id fingers, mice;  // the monitors of presses in other applications
+    id fingers, mice, dragMonitor, scrollMonitor;  // the monitors of presses/scrolls in other applications
     int modeToken, seenToken;
     TouchState state;
     NSTimeInterval since[kTouchKeyCount];
-    BOOL capsLock;
+    BOOL capsLock, globeDown;
     NSArray<NSString *> *legends;
+    NSString *inputBadge;
 
     NSStatusItem *item;
     // The whole keyboard or its left half, and the right half.
     NSArray<NSPanel *> *panels;
     NSArray<KeyView *> *views;
+    NSArray<KeyboardBarView *> *bars;
     BOOL split;  // wanted; in portrait it is whole all the same
+    unsigned scaleIndex;
+    BOOL hasCustomPos, hasCustomSplitPos;
+    double customOriginX, customOriginY, splitOffsetY;
     BOOL shown, atTop;
 
     ErhaiOskRise rise;
     __weak id focus;  // the controller of the client that has it
     NSRect caret;     // where, empty when the client does not tell
     unsigned looks;   // still to come after a finger
+    NSUInteger enterSeq;  // cancels pending rise debounce on leave/re-enter
+    NSUInteger touchSeq;  // cancels pending AppleEvent/lookups when superseded or scrolled
+    CFTimeInterval lastTouchAt, lastClickAt, lastScrollAt;
+    NSPoint lastClickScreenPt;
+    BOOL lastClickValid, lastGestureDragged;
 }
 
 - (instancetype)init {
@@ -266,10 +858,22 @@ static Keyboard *keyboard;
         }
     }
     [self publish];
-    panels = @[[self newPanel], [self newPanel]];
+    panels = @[[self newPanel:0], [self newPanel:1]];
     views = @[panels[0].contentView.subviews[0], panels[1].contentView.subviews[0]];
+    bars = @[panels[0].contentView.subviews[1], panels[1].contentView.subviews[1]];
     putAboveLockScreen(panels);
-    split = [NSUserDefaults.standardUserDefaults boolForKey:@"split"];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    split = [defaults boolForKey:@"split"];
+    if ([defaults objectForKey:@"scaleIndex"] != nil) {
+        scaleIndex = erhai_osk_clamp_scale((int)[defaults integerForKey:@"scaleIndex"]);
+    } else {
+        scaleIndex = ERHAI_OSK_SCALE_FULL;
+    }
+    hasCustomPos = [defaults boolForKey:@"hasCustomPos"];
+    customOriginX = [defaults doubleForKey:@"customOriginX"];
+    customOriginY = [defaults doubleForKey:@"customOriginY"];
+    hasCustomSplitPos = [defaults boolForKey:@"hasCustomSplitPos"];
+    splitOffsetY = [defaults doubleForKey:@"splitOffsetY"];
 
     if (desktop) {
         NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
@@ -296,8 +900,44 @@ static Keyboard *keyboard;
     }
     // A pen comes as a mouse. A press while the focus is being looked at is what an application makes of the finger.
     mice = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^(NSEvent *event) {
+        const CFTimeInterval now = CACurrentMediaTime();
+        self->lastClickAt = now;
+        self->lastClickScreenPt = event.locationInWindow;
+        self->lastClickValid = YES;
+        self->lastGestureDragged = NO;
         if (event.subtype == NSEventSubtypeTabletPoint) [self touchedElsewhere];
-        else if (!self->looks) erhai_osk_pressed(&self->rise, true);
+        else if (!self->looks && (now - self->lastTouchAt) > 0.35) erhai_osk_pressed(&self->rise, true);
+    }];
+    dragMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDragged handler:^(NSEvent *event) {
+        if (!self->lastClickValid || self->lastGestureDragged) return;
+        const NSPoint pt = event.locationInWindow;
+        const CGFloat dx = pt.x - self->lastClickScreenPt.x;
+        const CGFloat dy = pt.y - self->lastClickScreenPt.y;
+        if (dx * dx + dy * dy > kDragThreshold * kDragThreshold) {
+            self->lastGestureDragged = YES;
+            ++self->touchSeq;
+            if (!self->rise.up) ++self->enterSeq;
+        }
+    }];
+    const NSEventMask gestureMask = NSEventMaskScrollWheel | NSEventMaskMagnify | NSEventMaskSwipe | NSEventMaskRotate;
+    scrollMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:gestureMask handler:^(NSEvent *event) {
+        BOOL active = YES;
+        if (event.type == NSEventTypeScrollWheel) {
+            if (event.momentumPhase != NSEventPhaseNone) {
+                if (!self->rise.up) ++self->enterSeq;
+                return;
+            }
+            active = event.phase == NSEventPhaseBegan ||
+                     event.phase == NSEventPhaseChanged ||
+                     event.phase == NSEventPhaseMayBegin ||
+                     (event.phase == NSEventPhaseNone &&
+                      (fabs(event.scrollingDeltaX) > 0.25 || fabs(event.scrollingDeltaY) > 0.25));
+        }
+        if (!active) return;
+        self->lastScrollAt = CACurrentMediaTime();
+        self->lastGestureDragged = YES;
+        ++self->touchSeq;
+        if (!self->rise.up) ++self->enterSeq;
     }];
     notify_register_check([NSString stringWithFormat:@ERHAI_OSK_SEEN_FORMAT, getuid()].UTF8String, &seenToken);
     notify_register_dispatch([NSString stringWithFormat:@ERHAI_OSK_MODE_FORMAT, getuid()].UTF8String, &modeToken, dispatch_get_main_queue(), ^(int token) {
@@ -308,7 +948,7 @@ static Keyboard *keyboard;
     return self;
 }
 
-- (NSPanel *)newPanel {
+- (NSPanel *)newPanel:(NSUInteger)idx {
     NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                                   backing:NSBackingStoreBuffered defer:NO];
     panel.level = kCGAssistiveTechHighWindowLevel;
@@ -320,7 +960,14 @@ static Keyboard *keyboard;
     panel.opaque = NO;
     panel.backgroundColor = NSColor.clearColor;
     panel.contentView.wantsLayer = YES;
-    [panel.contentView addSubview:[[KeyView alloc] initWithFrame:panel.contentView.bounds]];
+    panel.contentView.autoresizesSubviews = NO;
+    panel.contentView.layer.cornerRadius = kCornerRadius;
+    panel.contentView.layer.masksToBounds = YES;
+    KeyView *kv = [[KeyView alloc] initWithFrame:NSZeroRect];
+    KeyboardBarView *bar = [[KeyboardBarView alloc] initWithFrame:NSZeroRect];
+    bar.panelIndex = idx;
+    [panel.contentView addSubview:kv];
+    [panel.contentView addSubview:bar];
     return panel;
 }
 
@@ -362,7 +1009,13 @@ static Keyboard *keyboard;
 
 - (void)press:(unsigned)key at:(NSTimeInterval)time {
     since[key] = time;
-    if (kTouchKeys[key].usage == kTouchHide) return;
+    const uint8_t usage = kTouchKeys[key].usage;
+    if (usage == kTouchHide) return;
+    if (usage == kTouchGlobe) {
+        globeDown = YES;
+        [self redraw:key from:state.now.modifiers];
+        return;
+    }
     const uint8_t before = state.now.modifiers;
     [self send:touch_down(&state, key)];
     [self redraw:key from:before];
@@ -372,22 +1025,126 @@ static Keyboard *keyboard;
     const NSTimeInterval held = time - since[key];
     // The time after which AppKit's press gesture takes a press for more than a click.
     const BOOL tapped = held < NSEvent.doubleClickInterval;
-    if (kTouchKeys[key].usage == kTouchHide) {
+    const uint8_t usage = kTouchKeys[key].usage;
+    if (usage == kTouchHide) {
         if (tapped) {
-            rise.up = false;
+            [self hideKeyboard];
         } else {
-            split = !split;
-            [NSUserDefaults.standardUserDefaults setBool:split forKey:@"split"];
-            [self letGo];
+            [self toggleSplit];
         }
-        [self settleAfter:0];
         return;
     }
-    if (kTouchKeys[key].usage == kTouchCapsLock && held < kCapsLockHold)
+    if (usage == kTouchGlobe) {
+        globeDown = NO;
+        [self redraw:key from:state.now.modifiers];
+        [self switchInputSource];
+        return;
+    }
+    if (usage == kTouchCapsLock && held < kCapsLockHold)
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((kCapsLockHold - held) * NSEC_PER_SEC)), dispatch_get_main_queue(),
                        ^{ [self up:key tapped:tapped]; });
     else
         [self up:key tapped:tapped];
+}
+
+- (void)switchInputSource {
+    (void)cycleKeyboardInputSource();
+    [self relabel];
+}
+
+- (void)stepScale:(int)delta {
+    const unsigned next = erhai_osk_clamp_scale((int)scaleIndex + delta);
+    if (next == scaleIndex) return;
+    scaleIndex = next;
+    [NSUserDefaults.standardUserDefaults setInteger:(NSInteger)scaleIndex forKey:@"scaleIndex"];
+    [self settleAfter:0];
+}
+
+- (void)toggleSplit {
+    split = !split;
+    [NSUserDefaults.standardUserDefaults setBool:split forKey:@"split"];
+    [self letGo];
+    [self settleAfter:0];
+}
+
+- (void)hideKeyboard {
+    rise.up = false;
+    lastTouchAt = 0;
+    lastClickValid = NO;
+    lastGestureDragged = NO;
+    ++enterSeq;
+    ++touchSeq;
+    [self settleAfter:0];
+}
+
+- (NSScreen *)targetScreen {
+    NSScreen *screen = nil;
+    for (NSScreen *s in NSScreen.screens)
+        if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
+    return screen ?: (NSScreen.mainScreen ?: NSScreen.screens.firstObject);
+}
+
+- (BOOL)allowsDrag {
+    return rise.mode != ERHAI_OSK_ALWAYS;
+}
+
+- (void)resetPosition {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (views[0].part != kTouchWhole) {
+        hasCustomSplitPos = NO;
+        splitOffsetY = 0.0;
+        [defaults setBool:NO forKey:@"hasCustomSplitPos"];
+        [defaults removeObjectForKey:@"splitOffsetY"];
+    } else {
+        hasCustomPos = NO;
+        customOriginX = 0.0;
+        customOriginY = 0.0;
+        [defaults setBool:NO forKey:@"hasCustomPos"];
+        [defaults removeObjectForKey:@"customOriginX"];
+        [defaults removeObjectForKey:@"customOriginY"];
+    }
+    [self settleAfter:0];
+}
+
+- (void)dragPanel:(NSUInteger)panelIndex fromOrigin:(NSPoint)startOrigin byDelta:(NSPoint)delta {
+    if (![self allowsDrag]) return;
+    NSScreen *screen = [self targetScreen];
+    if (!screen) return;
+    const NSRect vis = screen.visibleFrame;
+    const BOOL halves = (views[0].part != kTouchWhole);
+    if (!halves && panelIndex == 0) {
+        const NSSize sz = panels[0].frame.size;
+        double x = startOrigin.x + delta.x;
+        double y = startOrigin.y + delta.y;
+        erhai_osk_clamp_origin(&x, &y, sz.width, sz.height,
+                               vis.origin.x, vis.origin.y, NSMaxX(vis), NSMaxY(vis));
+        [panels[0] setFrameOrigin:NSMakePoint(x, y)];
+        hasCustomPos = YES;
+        customOriginX = x;
+        customOriginY = y;
+    } else if (halves) {
+        const NSSize sz0 = panels[0].frame.size;
+        double x0 = panels[0].frame.origin.x;
+        double y = startOrigin.y + delta.y;
+        erhai_osk_clamp_origin(&x0, &y, sz0.width, sz0.height,
+                               vis.origin.x, vis.origin.y, NSMaxX(vis), NSMaxY(vis));
+        [panels[0] setFrameOrigin:NSMakePoint(panels[0].frame.origin.x, y)];
+        [panels[1] setFrameOrigin:NSMakePoint(panels[1].frame.origin.x, y)];
+        hasCustomSplitPos = YES;
+        splitOffsetY = y;
+    }
+}
+
+- (void)savePosition {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (views[0].part != kTouchWhole && hasCustomSplitPos) {
+        [defaults setBool:YES forKey:@"hasCustomSplitPos"];
+        [defaults setDouble:splitOffsetY forKey:@"splitOffsetY"];
+    } else if (views[0].part == kTouchWhole && hasCustomPos) {
+        [defaults setBool:YES forKey:@"hasCustomPos"];
+        [defaults setDouble:customOriginX forKey:@"customOriginX"];
+        [defaults setDouble:customOriginY forKey:@"customOriginY"];
+    }
 }
 
 - (void)up:(unsigned)key tapped:(BOOL)tapped {
@@ -417,11 +1174,18 @@ static Keyboard *keyboard;
     const uint8_t down = state.now.modifiers;
     // Bits 1 and 5, 2 and 6: the left and right shift and option.
     legends = legendsWith((down & 0x22 ? shiftKey : 0) | (down & 0x44 ? optionKey : 0) | (capsLock ? alphaLock : 0));
+    inputBadge = currentInputSourceBadge();
     for (KeyView *view in views) view.needsDisplay = YES;
+    for (KeyboardBarView *bar in bars) {
+        bar.inputBadge = inputBadge;
+        bar.needsDisplay = YES;
+    }
 }
 
 - (BOOL)isOn:(unsigned)key {
-    return state.fingers[key] || state.now.modifiers & touch_modifier(key) || (capsLock && kTouchKeys[key].usage == kTouchCapsLock);
+    return state.fingers[key] || state.now.modifiers & touch_modifier(key) ||
+           (capsLock && kTouchKeys[key].usage == kTouchCapsLock) ||
+           (globeDown && kTouchKeys[key].usage == kTouchGlobe);
 }
 
 - (NSString *)legend:(unsigned)key {
@@ -434,26 +1198,117 @@ static Keyboard *keyboard;
 // a web page, one view with many fields, would keep the focus change to itself until the next key. An event without a meaning, the
 // one a script launches a running application with, makes AppKit look. A tap ends before the press gesture takes it for more than
 // a click, most of them long before that.
+- (BOOL)shouldRaiseForClient:(id<IMKTextInput>)client
+             fromFocusChange:(BOOL)fromFocusChange
+                  caretMoved:(BOOL)caretMoved {
+    const CFTimeInterval now = CACurrentMediaTime();
+    const BOOL recentTouch = (lastTouchAt > 0.0) && ((now - lastTouchAt) <= kTapFocusWindow);
+    const BOOL scrolledSinceTouch = (lastScrollAt > 0.0) && (lastScrollAt >= lastTouchAt - 0.05);
+    if (!recentTouch || lastGestureDragged || scrolledSinceTouch || rise.pointer) return NO;
+
+    ErhaiOskTapContext ctx = {};
+    ctx.fromFocusChange = fromFocusChange;
+    ctx.recentTouch = true;
+    ctx.draggedOrScrolled = false;
+    ctx.fallbackWindowOk = (now - lastTouchAt) <= kDirectTapFallbackWindow;
+    ctx.caretMoved = caretMoved;
+    if (client) {
+        const NSRange sel = client.selectedRange;
+        ctx.hasSelection = (sel.location != NSNotFound && sel.length > 0);
+        ctx.clientEmpty = (client.length == 0);
+        const NSRect liveCaret = queryClientCaretRect(client);
+        if (!NSEqualRects(liveCaret, NSZeroRect)) caret = liveCaret;
+    }
+
+    const BOOL hasFreshTap = lastClickValid &&
+                             (lastClickAt >= lastTouchAt - kClickTouchRaceTolerance) &&
+                             ((now - lastClickAt) <= kTapFocusWindow);
+    ctx.hasFreshTapPoint = hasFreshTap;
+
+    AXUIElementRef focused = copyFocusedAxElement();
+    ctx.focusedBlocks = (focused && elementBlocksOsk(focused));
+    if (ctx.focusedBlocks) {
+        CFRelease(focused);
+        return NO;
+    }
+    ctx.focusedIsText = (focused && elementIsTextInput(focused));
+
+    const pid_t frontPid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    ctx.tapInFrontApp = true;
+    if (hasFreshTap) {
+        const CGPoint qPt = appKitPointToQuartz(lastClickScreenPt);
+        AXUIElementRef hit = copyAxElementAtQuartzPoint(qPt);
+        if (hit) {
+            pid_t hitPid = 0;
+            AXUIElementGetPid(hit, &hitPid);
+            if (hitPid > 0 && frontPid > 0 && hitPid != frontPid) ctx.tapInFrontApp = false;
+            ctx.hitBlocks = elementBlocksOsk(hit);
+            ctx.hitIsText = !ctx.hitBlocks && elementIsTextInput(hit);
+            CFRelease(hit);
+        }
+        if (focused) {
+            CGRect axRect = CGRectZero;
+            if (copyElementFrame(focused, &axRect)) {
+                NSScreen *scr = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+                const CGFloat screenArea = scr ? (scr.frame.size.width * scr.frame.size.height) : 0.0;
+                const BOOL discrete = elementIsDiscreteTextRole(focused) ||
+                                      (ctx.focusedIsText && screenArea > 0.0 &&
+                                       axRect.size.width * axRect.size.height < screenArea * 0.80);
+                if (discrete) {
+                    ctx.focusedIsDiscreteText = true;
+                    ctx.tapInFocusedRect = CGRectContainsPoint(CGRectInset(axRect, -28.0, -28.0), qPt);
+                }
+            }
+        }
+        if (!NSEqualRects(caret, NSZeroRect)) {
+            ctx.hasCaretRect = true;
+            ctx.tapNearCaret = NSPointInRect(lastClickScreenPt, NSInsetRect(caret, -320.0, -72.0));
+        }
+        if (!ctx.hitIsText && !ctx.focusedIsDiscreteText && ctx.tapInFrontApp && frontPid > 0) {
+            CGRect winRect = CGRectZero;
+            if (copyFrontWindowFrame(frontPid, &winRect)) {
+                if (!CGRectContainsPoint(CGRectInset(winRect, -8.0, -8.0), qPt)) {
+                    ctx.tapInFrontApp = false;
+                } else if (qPt.y < winRect.origin.y + kWindowChromeHeight) {
+                    ctx.tapInWindowChrome = true;
+                }
+            }
+        }
+    }
+    if (focused) CFRelease(focused);
+    return erhai_osk_should_raise_for_tap(ctx) ? YES : NO;
+}
+
 - (void)touchedElsewhere {
+    const CFTimeInterval myTouchAt = CACurrentMediaTime();
+    lastTouchAt = myTouchAt;
+    lastGestureDragged = NO;
+    const NSUInteger myTouchSeq = ++touchSeq;
     erhai_osk_pressed(&rise, false);
     if (rise.up != shown) [self settleAfter:0];
     if (rise.mode != ERHAI_OSK_AUTO) return;
     IMKInputController *controller = focus;
     const BOOL asks = !rise.up && rise.text;
     const NSRange before = asks ? controller.client.selectedRange : NSMakeRange(NSNotFound, 0);
-    for (NSNumber *after in @[@0.25, @(NSEvent.doubleClickInterval + 0.1)]) {
+    for (NSNumber *after in @[@0.22, @(NSEvent.doubleClickInterval + 0.08)]) {
         ++looks;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(after.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             --self->looks;
+            if (self->touchSeq != myTouchSeq || self->lastGestureDragged ||
+                (self->lastScrollAt > 0.0 && self->lastScrollAt >= myTouchAt - 0.05)) {
+                return;
+            }
             const pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
             NSAppleEventDescriptor *nothing = [NSAppleEventDescriptor
                 appleEventWithEventClass:kASAppleScriptSuite eventID:kASLaunchEvent
                         targetDescriptor:[NSAppleEventDescriptor descriptorWithProcessIdentifier:front]
                                 returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
             [nothing sendEventWithOptions:NSAppleEventSendNoReply | NSAppleEventSendNeverInteract timeout:0 error:nil];
-            if (!asks || self->rise.up || self->focus != controller) return;
-            const NSRange now = controller.client.selectedRange;
-            erhai_osk_looked(&self->rise, now.length, !NSEqualRanges(now, before), !controller.client.length);
+            if (!asks || self->rise.up || self->rise.pointer || self->focus != controller) return;
+            const NSRange nowRange = controller.client.selectedRange;
+            const BOOL moved = !NSEqualRanges(nowRange, before);
+            if (![self shouldRaiseForClient:controller.client fromFocusChange:NO caretMoved:moved]) return;
+            erhai_osk_looked(&self->rise, (nowRange.location != NSNotFound && nowRange.length > 0), true, false);
             if (self->rise.up) [self settleAfter:0];
         });
     }
@@ -461,24 +1316,41 @@ static Keyboard *keyboard;
 
 - (void)enter:(id)controller client:(id<IMKTextInput>)client {
     focus = controller;
+    const NSUInteger seq = ++enterSeq;
     // The client is still busy with the focus change it reports.
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self->focus != controller) return;
-        self->caret = NSZeroRect;
-        [client attributesForCharacterIndex:0 lineHeightRectangle:&self->caret];
+        if (self->focus != controller || self->enterSeq != seq) return;
+        self->caret = queryClientCaretRect(client);
         // Without a field in the focus the length is INT_MAX. The Finder's icons take text too, to select a file by its name.
-        erhai_osk_focused(&self->rise, client.length != INT_MAX &&
-                          ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"]);
-        [self settleAfter:self->rise.up ? 0 : kNextField];
+        const BOOL isText = client.length != INT_MAX &&
+                            ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"];
+        if (!isText) {
+            erhai_osk_focused(&self->rise, false, false);
+            [self settleAfter:kNextField];
+            return;
+        }
+        if (self->rise.up) {
+            erhai_osk_focused(&self->rise, true, false);
+            [self settleAfter:0];
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kRiseDebounce * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (self->enterSeq != seq || self->focus != controller) return;
+            const BOOL userTap = [self shouldRaiseForClient:client fromFocusChange:YES caretMoved:NO];
+            erhai_osk_focused(&self->rise, true, userTap);
+            if (self->rise.up) [self settleAfter:0];
+        });
     });
 }
 
 - (void)leave:(id)controller {
     // The next client may enter before this one leaves.
     if (focus != controller) return;
+    ++enterSeq;
     focus = nil;
     caret = NSZeroRect;
-    erhai_osk_focused(&rise, false);
+    erhai_osk_focused(&rise, false, false);
     [self settleAfter:rise.up ? 0 : kNextField];
 }
 
@@ -517,36 +1389,94 @@ static Keyboard *keyboard;
 }
 
 - (void)settleAfter:(NSTimeInterval)delay {
-    NSScreen *screen = nil;
-    for (NSScreen *s in NSScreen.screens)
-        if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
-    if (!screen) screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    NSScreen *screen = [self targetScreen];
     const BOOL raise = screen && rise.up;
     if (raise) {
-        NSRect place = screen.frame;
-        const CGFloat across = place.size.width, tall = place.size.height;
+        const NSRect vis = screen.visibleFrame;
+        const NSRect full = screen.frame;
+        const CGFloat across = full.size.width, tall = full.size.height;
         const BOOL halves = split && across > tall;
-        place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
-        // Not over the password, which is in the lower half. A caret may have no width, and then intersects nothing.
-        atTop = rise.mode == ERHAI_OSK_ALWAYS ||
-                (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), place));
-        if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
+        const float factor = erhai_osk_scale_factor(scaleIndex);
+        // Only place at top on Lock Screen (ERHAI_OSK_ALWAYS) so the bottom-center password box stays visible.
+        // On desktop, always default to bottom placement (fixes DeepSeek Harness bottom input teleporting to top).
+        atTop = (rise.mode == ERHAI_OSK_ALWAYS);
+
+        CGFloat keyH = 0.0, w0 = 0.0, w1 = 0.0;
+        if (halves) {
+            const CGFloat scaledBase = tall * factor;
+            keyH = touch_height((float)scaledBase, (float)tall);
+            if (keyH < kMinKeyHeight) keyH = kMinKeyHeight;
+            const CGFloat maxHalfW = across * 0.48;
+            w0 = scaledBase * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters;
+            w1 = scaledBase * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters;
+            if (w0 > maxHalfW) w0 = maxHalfW;
+            if (w1 > maxHalfW) w1 = maxHalfW;
+        } else {
+            w0 = across * factor;
+            if (w0 < kMinWholeWidth) w0 = kMinWholeWidth;
+            if (w0 > across) w0 = across;
+            keyH = touch_height((float)w0, (float)tall);
+            if (keyH < kMinKeyHeight) keyH = kMinKeyHeight;
+            w1 = w0;
+        }
+        const CGFloat totalH = keyH + kBarHeight;
+
+        double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+        if (atTop) {
+            y0 = y1 = NSMaxY(vis) - totalH;
+            x0 = halves ? vis.origin.x : (vis.origin.x + (vis.size.width - w0) * 0.5);
+            x1 = NSMaxX(full) - w1;
+        } else if (halves) {
+            x0 = full.origin.x;
+            x1 = NSMaxX(full) - w1;
+            y0 = y1 = hasCustomSplitPos ? splitOffsetY : (vis.origin.y + 6.0);
+            erhai_osk_clamp_origin(&x0, &y0, w0, totalH, vis.origin.x, vis.origin.y, NSMaxX(vis), NSMaxY(vis));
+            y1 = y0;
+        } else {
+            if (hasCustomPos) {
+                x0 = customOriginX;
+                y0 = customOriginY;
+            } else {
+                x0 = vis.origin.x + (vis.size.width - w0) * 0.5;
+                y0 = vis.origin.y + 6.0;
+            }
+            erhai_osk_clamp_origin(&x0, &y0, w0, totalH, vis.origin.x, vis.origin.y, NSMaxX(vis), NSMaxY(vis));
+            x1 = NSMaxX(full) - w1;
+            y1 = y0;
+        }
+
         views[0].part = halves ? kTouchLeftHalf : kTouchWhole;
         views[1].part = kTouchRightHalf;
-        if (halves) place.size.width = tall * kTouchPartQuarters[kTouchLeftHalf] / kTouchRowQuarters;
-        [panels[0] setFrame:place display:YES];
-        place.size.width = tall * kTouchPartQuarters[kTouchRightHalf] / kTouchRowQuarters;
-        place.origin.x = NSMaxX(screen.frame) - place.size.width;
-        [panels[1] setFrame:place display:YES];
+        bars[0].halves = halves;
+        bars[1].halves = halves;
+        bars[0].scaleIndex = scaleIndex;
+        bars[1].scaleIndex = scaleIndex;
+        bars[0].inputBadge = inputBadge;
+        bars[1].inputBadge = inputBadge;
+
+        [panels[0] setFrame:NSMakeRect(x0, y0, w0, totalH) display:NO];
+        [views[0] setFrame:NSMakeRect(0.0, 0.0, w0, keyH)];
+        [bars[0] setFrame:NSMakeRect(0.0, keyH, w0, kBarHeight)];
+        views[0].needsDisplay = YES;
+        bars[0].needsDisplay = YES;
+
+        [panels[1] setFrame:NSMakeRect(x1, y1, w1, totalH) display:NO];
+        [views[1] setFrame:NSMakeRect(0.0, 0.0, w1, keyH)];
+        [bars[1] setFrame:NSMakeRect(0.0, keyH, w1, kBarHeight)];
+        views[1].needsDisplay = YES;
+        bars[1].needsDisplay = YES;
+
         if (shown && !halves) [panels[1] orderOut:nil];
         else if (shown) [panels[1] orderFrontRegardless];
     }
     if (raise == shown) return;
     shown = raise;
 
-    for (KeyView *view in views) {
-        CALayer *layer = view.layer;
-        const CGFloat height = view.frame.size.height, below = layer.superlayer.contentsAreFlipped ? height : -height;
+    for (NSUInteger i = 0; i < panels.count; ++i) {
+        NSPanel *panel = panels[i];
+        CALayer *layer = panel.contentView.layer;
+        const CGFloat height = panel.contentView.frame.size.height;
+        const CGFloat below = layer.superlayer.contentsAreFlipped ? height : -height;
         const CGFloat away = atTop ? -below : below;
         CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
         slide.fromValue = [layer animationForKey:@"slide"] ? [layer.presentationLayer valueForKeyPath:slide.keyPath] : @(shown ? away : 0);
@@ -559,7 +1489,7 @@ static Keyboard *keyboard;
         slide.delegate = self;
         [layer addAnimation:slide forKey:@"slide"];
         // Before the slide is there, the window would show the keyboard already up.
-        if (shown && (view == views[0] || views[0].part == kTouchLeftHalf)) [view.window orderFrontRegardless];
+        if (shown && (i == 0 || views[0].part == kTouchLeftHalf)) [panel orderFrontRegardless];
     }
 }
 
@@ -567,9 +1497,9 @@ static Keyboard *keyboard;
     (void)finished;
     // Only the slide down stays when it is over.
     if (slide.removedOnCompletion || shown) return;
-    for (KeyView *view in views) {
-        [view.window orderOut:nil];
-        [view.layer removeAnimationForKey:@"slide"];
+    for (NSPanel *panel in panels) {
+        [panel orderOut:nil];
+        [panel.contentView.layer removeAnimationForKey:@"slide"];
     }
     [self letGo];
 }

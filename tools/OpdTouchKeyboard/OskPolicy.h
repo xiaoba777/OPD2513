@@ -129,7 +129,7 @@ typedef struct {
 } ErhaiOskRise;
 
 static inline void erhai_osk_set_mode(ErhaiOskRise *k, enum ErhaiOskMode mode) {
-    if (mode != k->mode) k->up = mode == ERHAI_OSK_ALWAYS || (mode == ERHAI_OSK_AUTO && k->text);
+    if (mode != k->mode) k->up = mode == ERHAI_OSK_ALWAYS;
     k->mode = mode;
 }
 
@@ -138,15 +138,84 @@ static inline void erhai_osk_pressed(ErhaiOskRise *k, bool pointer) {
     if (!pointer && k->mode == ERHAI_OSK_ALWAYS) k->up = true;
 }
 
-static inline void erhai_osk_focused(ErhaiOskRise *k, bool text) {
+static inline void erhai_osk_focused(ErhaiOskRise *k, bool text, bool userTap) {
     k->text = text;
-    if (k->mode == ERHAI_OSK_AUTO) k->up = text && (k->up || !k->pointer);
+    if (k->mode == ERHAI_OSK_AUTO) {
+        if (!text) k->up = false;
+        else if (!k->up && userTap && !k->pointer) k->up = true;
+    }
 }
 
 // The focus is where it was before a finger came down: a tap in the text puts the caret somewhere or finds an empty field, a
 // scroll does neither, and a selection is made to be copied.
 static inline void erhai_osk_looked(ErhaiOskRise *k, bool selection, bool moved, bool blank) {
     if (k->mode == ERHAI_OSK_AUTO && k->text && !selection && (moved || blank)) k->up = true;
+}
+
+// Inputs for deciding whether a touch tap should raise OpdTouchKeyboard in AUTO mode across native AppKit,
+// Spotlight/SwiftUI, and AX-opaque Electron/Chromium apps.
+typedef struct {
+    bool fromFocusChange;       // true in enter:client:, false in touchedElsewhere (already-focused)
+    bool recentTouch;           // lastTouchAt > 0 && (now - lastTouchAt) <= tap window
+    bool draggedOrScrolled;     // pointer drag > threshold OR scroll/gesture occurred at/after touch
+    bool hasFreshTapPoint;      // lastClickValid && lastClickAt >= lastTouchAt - 0.08 && recent
+    bool tapInFrontApp;         // !hasFreshTapPoint || hitPid == 0 || frontPid == 0 || hitPid == frontPid
+    bool tapInWindowChrome;     // fresh tap landed in top titlebar/toolbar strip (< 56 pt from window top)
+    bool focusedBlocks;         // focused AX element has a blocked control role
+    bool hitBlocks;             // AX element at fresh tap point has a blocked control role
+    bool hitIsText;             // AX element at fresh tap point is text input
+    bool focusedIsDiscreteText; // focused AX element is discrete text field (< 80% screen) with known frame
+    bool tapInFocusedRect;      // fresh tap point is inside expanded focused frame
+    bool focusedIsText;         // focused AX element is text input (discrete or non-discrete)
+    bool hasCaretRect;          // IMK client returned a valid non-empty live caret rect
+    bool tapNearCaret;          // fresh tap point is inside expanded live caret rect
+    bool fallbackWindowOk;      // (now - lastTouchAt) <= direct fallback window
+    bool caretMoved;            // selectedRange changed after tap (already-focused path)
+    bool clientEmpty;           // client.length == 0 (already-focused path)
+    bool hasSelection;          // selectedRange.length > 0 (copy/selection must not pop OSK)
+} ErhaiOskTapContext;
+
+static inline bool erhai_osk_should_raise_for_tap(ErhaiOskTapContext c) {
+    if (!c.recentTouch || c.draggedOrScrolled) return false;
+    if (c.focusedBlocks || c.hitBlocks) return false;
+    if (!c.fromFocusChange && c.hasSelection) return false;
+    if (c.hasFreshTapPoint) {
+        if (!c.tapInFrontApp) return false;
+        if (c.hitIsText) return true;
+        if (c.focusedIsDiscreteText) return c.tapInFocusedRect;
+        // AX-opaque app (e.g. Electron/Chromium DeepSeek Harness, Edge, WebView).
+        if (c.hasCaretRect) return c.tapNearCaret;
+        if (c.tapInWindowChrome) return false;
+        if (c.fromFocusChange) return true;
+        return c.caretMoved || c.clientEmpty;
+    }
+    if (!c.fallbackWindowOk) return false;
+    if (c.fromFocusChange) return true;
+    return c.caretMoved || c.clientEmpty;
+}
+
+enum { ERHAI_OSK_SCALE_COMPACT = 0, ERHAI_OSK_SCALE_MEDIUM = 1, ERHAI_OSK_SCALE_FULL = 2 };
+
+static inline unsigned erhai_osk_clamp_scale(int scaleIndex) {
+    return scaleIndex <= 0 ? 0u : (scaleIndex >= 2 ? 2u : (unsigned)scaleIndex);
+}
+
+static inline float erhai_osk_scale_factor(unsigned scaleIndex) {
+    return scaleIndex == 0u ? 0.62f : (scaleIndex == 1u ? 0.80f : 1.00f);
+}
+
+// Clamp a floating panel origin (x, y) of size (w, h) strictly inside a screen bounds rect.
+static inline void erhai_osk_clamp_origin(double *x, double *y, double w, double h,
+                                          double minX, double minY, double maxX, double maxY) {
+    if (!x || !y) return;
+    const double loX = minX;
+    const double hiX = (maxX - w > loX) ? (maxX - w) : loX;
+    const double loY = minY;
+    const double hiY = (maxY - h > loY) ? (maxY - h) : loY;
+    if (*x < loX) *x = loX;
+    if (*x > hiX) *x = hiX;
+    if (*y < loY) *y = loY;
+    if (*y > hiY) *y = hiY;
 }
 
 // Whether the system's keyboard has to be switched. ENABLED is the setting, RUNNING its process: one can be there without the

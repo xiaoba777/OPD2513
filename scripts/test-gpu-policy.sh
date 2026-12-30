@@ -5,13 +5,13 @@ cd "$(dirname "$0")/.."
 tempdir="$(mktemp -d "${TMPDIR:-/tmp}/opd2513-policy.XXXXXXXX")"
 cleanup_policy_tests() {
     rm -f "$tempdir/DcvsLoopTest" "$tempdir/dcvs-loop.inc" "$tempdir/IcelandHfi.o" \
-        "$tempdir/CpuPolicyTest" "$tempdir/GpuPolicyTest" "$tempdir/MetalHudPolicyTest" \
+        "$tempdir/CpuPolicyTest" "$tempdir/GpuPolicyTest" "$tempdir/MetalHudPolicyTest" "$tempdir/OskPolicyTest" \
         "$tempdir/PadMonitor" "$tempdir/PadFpsHud"
     rmdir "$tempdir"
 }
 trap cleanup_policy_tests EXIT
 
-for suite in CpuPolicyTest GpuPolicyTest MetalHudPolicyTest; do
+for suite in CpuPolicyTest GpuPolicyTest MetalHudPolicyTest OskPolicyTest; do
     "${CXX:-c++}" -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -fno-exceptions -fno-rtti \
         "tests/$suite.cpp" -o "$tempdir/$suite"
     "$tempdir/$suite"

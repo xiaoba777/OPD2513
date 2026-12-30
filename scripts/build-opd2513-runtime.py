@@ -302,6 +302,11 @@ def build_osk(board: Path, work: Path, sdk: str, pagesize: str) -> list[str]:
     tk_ent.write_bytes(plistlib.dumps({
         'com.apple.developer.hid.virtual.device': True,
         'com.apple.private.SkyLight.accessibility.ui': True,
+        'com.apple.private.tcc.allow': [
+            'kTCCServicePostEvent',
+            'kTCCServiceListenEvent',
+            'kTCCServiceAccessibility',
+        ],
     }))
     subprocess.run([
         'codesign', '--force', '--sign', '-', '--pagesize', pagesize,

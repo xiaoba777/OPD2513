@@ -20,7 +20,7 @@ grep -E 'opd2513-stage boot=|metal-boot' /private/var/log/opd2513-stage.log | ta
 - `page` 是内核页字节数。`gmu`、`hfi`、`ctx`、`run` 可定位底层初始化进度。`pub` 记录 GPU 服务发布返回值，`rounds` 和 `test` 分别记录两轮自检结果和错误码。
 - `stage` 从 0 到 5 依次表示尚未进入加速器发布、查找父类、类初始化、实例和属性设置、服务挂接、已调用注册。`load` 是加载返回值，`waitMs` 是计划的额外等待总和，`status` 是最终状态，`elapsedMs` 是 GPU 初始化线程运行至记录时的耗时。
 - 看到 `stage=5 status=0x0`（中间有其他字段）和 `registered=1` 后，再核对同次启动的 WindowServer 日志中是否出现 `Metal compositor activated.`。注册成功仍可能遇到用户态插件加载失败。旧镜像、未启用 Metal 或启动脚本的五次查询结束时尚未发布结果都可能记为 `unavailable`，此时重查第一条命令。
-- 早期设备报告显示 WindowServer 等待 Metal 设备 30 秒后退出。现有证据无法区分当时的页大小、服务注册和用户态加载问题。新版本需要多次冷启动检查。
+- 早期设备报告显示 WindowServer 等待 Metal 设备 30 秒后退出。早期构建记录将该问题定位到混合页检查，原库 `5aed06d` 已通过上机测试。本次改动仍需多次冷启动检查。
 
 ### 日用模式
 
@@ -55,7 +55,9 @@ grep -E 'opd2513-stage boot=|metal-boot' /private/var/log/opd2513-stage.log | ta
 
 ### 运行时迁移
 
-新镜像的屏幕共享默认使用标准模式，保留现有的显式选择。只有旧登录键盘助手仍在、替代键盘及其助手都已安装时才迁移旧设置。没有引入原库新增的输入监听权限、系统服务禁用项或内核栈参数改动。
+新镜像的屏幕共享默认使用标准模式，保留现有的显式选择。只有旧登录键盘助手仍在、替代键盘及其助手都已安装时才迁移旧设置。保留原库 `8e9b992` 的触控键盘、输入法切换、音频周期和静音控制。触控键盘沿用原库的事件发送、事件监听与辅助功能权限。保留崩溃诊断服务，不追加禁用系统服务的启动项。
+
+构建应包含已验证的板级补丁。检查内核的 `_unixnu_kernel_stack_shift` 为 31、UFS DMA 调用 `_ml_io_map_wcomb`、存在 `NativeAdrenoQueryCpuPages_upstream` 且无 `cs_native4k_prepare`。打包后核对 4 KiB 代码签名页、信任缓存、载荷和 AVB 签名。
 
 ### 帧率浮窗
 

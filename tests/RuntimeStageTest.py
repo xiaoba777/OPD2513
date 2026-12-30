@@ -33,3 +33,12 @@ assert 'iceland-vm16k.patch' in series
 assert '-DICELAND_VM16K=1' in Path('configs/iceland_macos_defconfig').read_text()
 assert "a840_dir / 'IcelandAdrenoCpu.cpp'" in Path('package/build-iceland-adreno840.py').read_text()
 print('Metal boot snapshot, delayed registration, legacy kernel and VM16K wiring passed')
+
+# Keep the board-specific boot prerequisites from the working OPD2513 image.
+patches = Path('patches/xnu-12377')
+ufs = (patches / 'iceland-board-ufs-pac.patch').read_text()
+assert 'unixnu_kernel_stack_shift = 31;' in ufs
+assert 'opd_dma_va = ml_io_map_wcomb(OPD_DMA_PHYS_BASE, OPD_DMA_PHYS_SIZE)' in ufs
+assert '0x82920000ULL' in (patches / 'iceland-wifi-dma-normal-nc.patch').read_text()
+assert 'iceland-board-ufs-pac.patch' in series and 'iceland-wifi-dma-normal-nc.patch' in series
+print('Board kernel stack and UFS DMA prerequisites passed')
