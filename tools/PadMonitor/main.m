@@ -100,6 +100,7 @@ typedef struct {
     uint32_t cpuMMHz, cpuMMaxMHz, cpuMUtilPct; double cpuMTempC; BOOL cpuMTempValid;
     uint32_t cpuPMHz, cpuPMaxMHz, cpuPUtilPct; double cpuPTempC; BOOL cpuPTempValid;
     uint32_t gpuMHz, gpuMaxMHz, gpuCapMHz, gpuPanelHz, gpuBusyPct, gpuPerfLevel, gpuBwLevel; double gpuTempC; BOOL gpuTempValid;
+    uint32_t gpuCapReason, gpuThermalSeconds;
     BOOL hasVpuTelemetry;
     uint32_t vpuReady, vpuActive, vpuMHz, vpuSessions, vpuFrames, vpuSuspends, vpuResolution, vpuErrors;
     BOOL hasThermalUnlock;
@@ -109,6 +110,26 @@ typedef struct {
     BOOL hasPsciTelemetry;
     uint32_t psciIdleTotal, psciIdleFails, sleepPsciEntries, sleepPsciDepth;
 } BattTelemetry;
+
+static NSString *gpuCapReason(const BattTelemetry *t) {
+    switch (t->gpuCapReason) {
+        case 1: return @"省电模式";
+        case 2: return @"均衡模式";
+        case 3: return @"GPU 温控";
+        case 4: return @"CPU 温控";
+        case 5: return @"电池温控";
+        case 6: return @"等待恢复";
+        default: return t->gpuCapMHz < t->gpuMaxMHz ? @"已限频" : @"正常";
+    }
+}
+
+static NSString *gpuCapDetail(const BattTelemetry *t) {
+    if (!t->gpuCapMHz) return @"";
+    NSString *duration = t->gpuCapReason >= 3 ?
+        [NSString stringWithFormat:@" · 已持续 %u 秒", t->gpuThermalSeconds] : @"";
+    return [NSString stringWithFormat:@"调频上限 %u MHz · 内屏 %u Hz · %@%@",
+            t->gpuCapMHz, t->gpuPanelHz, gpuCapReason(t), duration];
+}
 
 static long long dictSignedInt(NSDictionary *d, NSString *k, long long def) { id v = d[k]; return [v isKindOfClass:[NSNumber class]] ? [v longLongValue] : def; }
 static int32_t dictSignedInt32(NSDictionary *d, NSString *k, int32_t def) { id v = d[k]; return [v isKindOfClass:[NSNumber class]] ? (int32_t)[v unsignedIntValue] : def; }
@@ -160,6 +181,8 @@ static BattTelemetry readBatteryTelemetry(void) {
             int32_t cm = dictSignedInt32(p, @"CpuMTempDeciC", -1000); if (cm > -500 && cm < 1500) { t.cpuMTempValid = YES; t.cpuMTempC = cm / 10.0; }
             t.cpuPMHz = dictUInt32(p, @"CpuPMHz", 0); t.cpuPMaxMHz = dictUInt32(p, @"CpuPMaxMHz", 4230); t.cpuPUtilPct = dictUInt32(p, @"CpuPUtilPct", 0);
             int32_t cp = dictSignedInt32(p, @"CpuPTempDeciC", -1000); if (cp > -500 && cp < 1500) { t.cpuPTempValid = YES; t.cpuPTempC = cp / 10.0; }
+            t.gpuCapReason = dictUInt32(p, @"GpuCapReason", 0);
+            t.gpuThermalSeconds = dictUInt32(p, @"GpuThermalSeconds", 0);
             t.gpuCapMHz = dictUInt32(p, @"GpuCapMHz", 0);
             t.gpuPanelHz = dictUInt32(p, @"GpuPanelHz", 0);
             t.gpuMHz = dictUInt32(p, @"GpuMHz", 0); t.gpuMaxMHz = dictUInt32(p, @"GpuMaxMHz", 1200); t.gpuBusyPct = dictUInt32(p, @"GpuBusyPct", 0);
@@ -3147,7 +3170,7 @@ static void displayReconfigCallback(CGDirectDisplayID d, CGDisplayChangeSummaryF
         (double)t->voltageMv / 1000.0, t->amperageMa, battW >= 0 ? @"+" : @"", battW, t->tempC,
         t->cpuMMHz, t->cpuMUtilPct, t->cpuMTempC, t->cpuPMHz, t->cpuPUtilPct, t->cpuPTempC,
         t->gpuMHz, t->gpuBusyPct, t->gpuPerfLevel, t->gpuBwLevel, t->gpuTempC,
-        t->gpuCapMHz ? [NSString stringWithFormat:@"调频上限 %u MHz · 内屏 %u Hz", t->gpuCapMHz, t->gpuPanelHz] : @"",
+        gpuCapDetail(t),
         t->psciIdleTotal, t->psciIdleFails, t->sleepPsciEntries, sleepDepthName(t->sleepPsciDepth)];
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
     [pb clearContents];
@@ -3433,8 +3456,7 @@ static void displayReconfigCallback(CGDirectDisplayID d, CGDisplayChangeSummaryF
         self.cpuPTemp.textColor = t.cpuPTempValid ? socTempColor(t.cpuPTempC) : [NSColor secondaryLabelColor];
 
         self.gpuFreq.stringValue = [NSString stringWithFormat:@"GPU Adreno 840: %4u / %u MHz   占用 %2u%% (L%u·BW%u)", t.gpuMHz, gMax, t.gpuBusyPct, t.gpuPerfLevel, t.gpuBwLevel];
-        self.gpuFreq.toolTip = t.gpuCapMHz ?
-            [NSString stringWithFormat:@"当前调频上限 %u MHz，内屏 %u Hz", t.gpuCapMHz, t.gpuPanelHz] : nil;
+        self.gpuFreq.toolTip = t.gpuCapMHz ? gpuCapDetail(&t) : nil;
         self.gpuBar.progress = (double)t.gpuMHz / (double)gMax;
         self.gpuTemp.stringValue = t.gpuTempValid ? [NSString stringWithFormat:@"%.1f°C", t.gpuTempC] : @"--.-°C";
         self.gpuTemp.textColor = t.gpuTempValid ? socTempColor(t.gpuTempC) : [NSColor secondaryLabelColor];
@@ -3444,18 +3466,21 @@ static void displayReconfigCallback(CGDirectDisplayID d, CGDisplayChangeSummaryF
         if (t.gpuCapMHz && t.gpuPanelHz) {
             self.gpuCapLabel.stringValue = [NSString stringWithFormat:
                 @"GPU 调频上限   %u / %u MHz    内屏 %u Hz", t.gpuCapMHz, gMax, t.gpuPanelHz];
-            self.gpuCapBadge.stringValue = t.gpuCapMHz < gMax ? @"已限频" : @"正常";
-            self.gpuCapBadge.textColor = t.gpuCapMHz < gMax ? NSColor.systemOrangeColor : NSColor.systemGreenColor;
+            self.gpuCapBadge.stringValue = gpuCapReason(&t);
+            self.gpuCapBadge.toolTip = self.gpuCapLabel.toolTip = gpuCapDetail(&t);
+            self.gpuCapBadge.textColor = t.gpuCapReason >= 3 ? NSColor.systemOrangeColor : NSColor.systemGreenColor;
             self.gpuCapBar.progress = fmin(1.0, (double)t.gpuCapMHz / gMax);
         } else {
             self.gpuCapLabel.stringValue = @"GPU 调频上限   暂无内核遥测";
             self.gpuCapBadge.stringValue = @"—";
+            self.gpuCapBadge.toolTip = self.gpuCapLabel.toolTip = nil;
             self.gpuCapBar.progress = 0;
         }
 
         double peakSoc = fmax(maxCpuT, t.gpuTempValid ? t.gpuTempC : -100.0);
         NSString *uTag = t.thermalUnlock ? @" · 🔥已解锁" : @"";
-        if (peakSoc >= (t.thermalUnlock ? 98.0 : 88.0)) { self.socBadge.stringValue = [NSString stringWithFormat:@"温控保护中 (%.1f°C)%@", peakSoc, uTag]; self.socBadge.textColor = [NSColor systemRedColor]; }
+        if (t.gpuCapReason >= 3 && t.gpuCapReason <= 5) { self.socBadge.stringValue = [NSString stringWithFormat:@"%@ · %u 秒%@", gpuCapReason(&t), t.gpuThermalSeconds, uTag]; self.socBadge.textColor = NSColor.systemOrangeColor; }
+        else if (peakSoc >= (t.thermalUnlock ? 98.0 : 88.0)) { self.socBadge.stringValue = [NSString stringWithFormat:@"芯片高温 (%.1f°C)%@", peakSoc, uTag]; self.socBadge.textColor = [NSColor systemRedColor]; }
         else if (peakSoc >= 70.0) { self.socBadge.stringValue = [NSString stringWithFormat:@"高负载运行 (%.1f°C)%@", peakSoc, uTag]; self.socBadge.textColor = [NSColor systemOrangeColor]; }
         else if (peakSoc > 0.0) { self.socBadge.stringValue = [NSString stringWithFormat:@"凉爽省电 (%.1f°C)%@", peakSoc, uTag]; self.socBadge.textColor = [NSColor systemGreenColor]; }
         else { self.socBadge.stringValue = t.thermalUnlock ? @"SM8850P · 🔥软温控墙已解锁" : @"SM8850P 实时遥测"; self.socBadge.textColor = [NSColor systemCyanColor]; }

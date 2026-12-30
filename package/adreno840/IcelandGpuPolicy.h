@@ -28,59 +28,90 @@ inline uint32_t pollMs(uint32_t mode, bool idle, uint32_t hz, bool presenting) {
     return presenting && period < normal ? period : normal;
 }
 
+inline uint32_t effectiveMode(uint32_t selected, bool systemLpm) {
+    return selected == 1 && systemLpm ? 0 : selected;
+}
+
 struct ThermalLimits {
     int32_t emergency, cpuEmergency, warm, hot, cool, cpuCool;
+    uint32_t mode;
 };
 
 inline ThermalLimits limitsFor(uint32_t mode, bool manualUnlock) {
-    // Keep the existing sensor thresholds. A mode change cannot opt in to unlock.
-    if (manualUnlock) return {1035, 1045, 1030, 1025, 1005, 1030};
-    if (mode >= 2)    return {1030, 1040, 1010, 980, 930, 960};
-    if (mode == 0)    return {1000, 1020, 910, 860, 820, 860};
-    return {1020, 1030, 960, 910, 860, 900};
+    // A manual change affects the die thresholds only. Preserve the mode and battery caps.
+    if (manualUnlock) return {1035, 1045, 1030, 1025, 1005, 1030, mode};
+    if (mode >= 2)    return {980, 1000, 920, 860, 800, 850, mode};
+    if (mode == 0)    return {840, 880, 760, 700, 650, 700, mode};
+    return {900, 920, 830, 760, 700, 760, mode};
 }
+
+// Values exported as GpuCapReason in the battery registry.
+enum CapReason : uint32_t {
+    Unrestricted = 0, PowerSave = 1, Balanced = 2,
+    GpuHeat = 3, CpuHeat = 4, BatteryHeat = 5, Recovering = 6
+};
 
 class ThermalCap {
 public:
     ThermalCap(uint32_t lo, uint32_t hi) : low_(lo), high_(hi), current_(hi) {}
     uint32_t level() const { return current_; }
+    uint32_t profile(uint32_t mode) const {
+        return clampLevel(mode == 0 ? 10u : (mode == 1 ? 14u : high_), low_, high_);
+    }
+    uint32_t effective(uint32_t mode) const {
+        return clampLevel(current_, low_, profile(mode));
+    }
+    CapReason reason(uint32_t mode) const {
+        if (current_ < profile(mode)) return source_;
+        if (profile(mode) == high_) return Unrestricted;
+        return mode == 0 ? PowerSave : Balanced;
+    }
 
     // Input units are tenths of a degree C. One call per 500 ms.
-    uint32_t sample(int32_t gpu, int32_t cpu, int32_t battery, const ThermalLimits &limits) {
-        uint32_t target = high_;
-        uint32_t step = 1;
+    uint32_t sample(int32_t gpu, int32_t cpu, int32_t battery, const ThermalLimits &limits,
+                    bool gpuSensor = true) {
+        const bool daily = limits.mode < 2;
+        const CapReason dieReason = gpuSensor ? GpuHeat : CpuHeat;
+        const uint32_t top = profile(limits.mode);
+        uint32_t target = high_, step = 1;
+        source_ = Recovering;
         if (gpu >= limits.emergency || cpu >= limits.cpuEmergency || battery >= 445) {
-            target = ceiling(11, 3);
+            target = ceiling(top, daily ? 6 : 11, 3);
             step = 2;
+            source_ = battery >= 445 ? BatteryHeat : (cpu >= limits.cpuEmergency ? CpuHeat : dieReason);
         } else if (gpu >= limits.warm || battery >= 425) {
-            target = ceiling(14, 2);
+            target = ceiling(top, daily ? 10 : 14, 2);
+            source_ = battery >= 425 ? BatteryHeat : dieReason;
         } else if (gpu >= limits.hot || battery >= 405) {
-            target = ceiling(16, 1);
+            target = ceiling(top, daily ? 12 : 16, 1);
+            source_ = battery >= 405 ? BatteryHeat : dieReason;
         } else if (gpu > -1000 && cpu > -1000 && battery > -1000 &&
                    gpu <= limits.cool && cpu < limits.cpuCool && battery < 395) {
-            // Require two seconds of continuous cooling before gradual recovery.
             if (coolSamples_ < 4) ++coolSamples_;
             if (coolSamples_ >= 4 && current_ < high_) ++current_;
             return current_;
         }
         coolSamples_ = 0;
-        // A hotter sample must never lift a stricter cap, even across profiles.
-        if (current_ > target) current_ -= current_ - target < step ? current_ - target : step;
+        // Begin a cut at the active ceiling, not an inaccessible hardware maximum.
+        // Never climb on a hot sample, including after changing modes.
+        if (current_ > target) {
+            if (current_ > top) current_ = top;
+            current_ -= current_ - target < step ? current_ - target : step;
+        }
         return current_;
     }
 
     void resetCooling() { coolSamples_ = 0; }
 
 private:
-    uint32_t ceiling(uint32_t nominal, uint32_t drop) const {
-        // Retain a derating step even at exactly L16/L14/L11. Saturate at
-        // the configured minimum instead of falling straight to it on equality.
-        const uint32_t cap = high_ > drop ? high_ - drop : low_;
+    uint32_t ceiling(uint32_t top, uint32_t nominal, uint32_t drop) const {
+        const uint32_t cap = top > drop ? top - drop : low_;
         return clampLevel(nominal, low_, cap > low_ ? cap : low_);
     }
     const uint32_t low_, high_;
     uint32_t current_;
     uint32_t coolSamples_ = 0;
+    CapReason source_ = Unrestricted;
 };
 
 } // namespace iceland_gpu

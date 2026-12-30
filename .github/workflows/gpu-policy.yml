@@ -9,7 +9,9 @@ on:
       - 'package/power/**'
       - 'tools/PadMonitor/**'
       - 'tools/PadAudio/PadAudioConfig.h'
-      - 'tests/GpuPolicyTest.cpp'
+      - 'tests/*PolicyTest.cpp'
+      - 'tests/RuntimeStageTest.py'
+      - 'scripts/build-opd2513-runtime.py'
       - 'scripts/test-gpu-policy.sh'
       - '.github/workflows/gpu-policy.yml'
   pull_request:
@@ -30,5 +32,5 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Exercise GPU policy and cross-compile PadMonitor on macOS
+      - name: Exercise CPU and GPU policies and cross-compile PadMonitor on macOS
         run: bash scripts/test-gpu-policy.sh

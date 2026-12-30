@@ -8,13 +8,14 @@
 
 ## 简体中文
 
-### 日用调频版本
+### 日用调频 V2
 
-这个分支基于 [opd2513-unixnu-build 的 9e96539](https://github.com/xiaoba777/opd2513-unixnu-build/commit/9e965397638472ecef25e56156c2ad26e908186c)。历史启动日志对应早期构建。新版调频策略已通过主机模拟，仍需 OPD2513 真机验证。
+这个分支基于 [opd2513-unixnu-build 的 9e96539](https://github.com/xiaoba777/opd2513-unixnu-build/commit/9e965397638472ecef25e56156c2ad26e908186c)，选择性移植了 [cbebe87](https://github.com/xiaoba777/opd2513-unixnu-build/commit/cbebe87d867dcda7d7347666ca1dcdcbf2c0162a) 和 [fa0711e](https://github.com/xiaoba777/opd2513-unixnu-build/commit/fa0711e4d2dd6f0e9221381f58c548a39f3c4cdf) 的调频及运行时改动。历史启动日志对应早期构建。新版调频策略已通过主机模拟，仍需 OPD2513 真机验证。
 
 - **刷新率**随用户设置保留。切换性能模式、插拔电源都不会强制改为 144 Hz。启动保持原有面板时序。首次打开 PadMonitor 时，若内屏为 120 Hz 主屏且没有保存的模式或刷新率，控制台会尝试设置为 90 Hz。
-- **调频**使用内屏实际刷新率、DPU 显示确认、等待 GPU 完成的时间和忙碌计数器。PadMonitor 可查看当前频率、允许上限和内屏刷新率。切换性能模式会恢复温控保护，极致模式也不会自动解锁。
-- **本地测试**运行 `bash scripts/test-gpu-policy.sh`。Linux 和 macOS 均可运行 C++ 测试，macOS 还会编译并链接 PadMonitor。GitHub Actions 的 `GPU policy and PadMonitor` 无需固件密钥。
+- **日用上限**在默认启动配置下，均衡档的 GPU 上限为 826 MHz，省电档为 539 MHz，性能和极致档为 967 MHz。CPU 按 SCMI 频点表选择档位，均衡档 M/P 核上限为 2.65/3.05 GHz，省电档为 2.0/2.2 GHz。
+- **调频**使用内屏实际刷新率、DPU 显示确认、等待 GPU 完成的时间和忙碌计数器。PadMonitor 可查看当前频率、允许上限和内屏刷新率，诊断快照包含限频原因和温控时长。切换性能模式会恢复温控保护，极致模式也不会自动解锁。
+- **本地测试**运行 `bash scripts/test-gpu-policy.sh`。Linux 和 macOS 均可运行 CPU/GPU 策略测试和运行时脚本语法检查，macOS 还会编译并链接 PadMonitor。GitHub Actions 的 `GPU policy and PadMonitor` 无需固件密钥。
 - **完整镜像**使用手动工作流 `Build OPD2513 16G+512G`，NativeMetal 默认开启。新仓库须单独配置只读固件密钥 `FIRMWARE_DEPLOY_KEY`，并核对设备的 `UNIXNU_UNIQUE_CHIP_ID`。不要把固件或密钥提交到源码仓库。
 
 [调频策略、回归方法和实机验收清单](docs/gpu-daily.md)
@@ -179,6 +180,8 @@ bash tools/PadAudio/build.sh
 ---
 
 ## English
+
+The daily V2 profile incorporates selected changes from upstream `cbebe87` and `fa0711e`. Balanced and PowerSave cap the GPU at 826 and 539 MHz by default. Performance and Extreme retain the configured maximum of 967 MHz. Run `bash scripts/test-gpu-policy.sh` for host checks. Hardware validation is pending.
 
 Source-only UniXNU Format 2 device repository for **OnePlus Pad 3 Pro** (`OPD2513` / `OP6547L1`, Qualcomm **SM8850P / Snapdragon 8 Elite Gen 5**, 16 GB LPDDR5X RAM with ~`15 GiB` usable in macOS via `uefi-iceland` full memory map and `vm16k`, 3392×2400 **60 / 90 / 120 / 144 Hz** dual-DSI panel, UFS 4.1, Adreno 840), targeting **macOS 27.3 (`26C5035r`, `arm64e`)**.
 

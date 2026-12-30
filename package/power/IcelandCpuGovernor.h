@@ -4,7 +4,7 @@
 // CPU demand tracker for an SCMI performance domain using Linux PELT (kernel/sched/pelt.c):
 //   - 32 ms half-life geometric decay traveling with each thread via sched_perfcontrol state.
 //   - Decaying per-CPU runqueue busy utilisation preserving rapid WindowServer/Metal handoffs.
-//   - Decaying ~1.69 GHz interactive activity floor cleared on >=2 ms idle and released when core idles.
+//   - Decaying ~1.48 GHz interactive activity floor cleared on >=2 ms idle and released when core idles.
 //   - Mode-aware touch/input boost floors strictly subordinate to thermalCapKhz.
 #pragma once
 #include <stdint.h>
@@ -17,6 +17,7 @@ constexpr uint32_t kUtilOne = 1u << 20;   // thread utilisation 1.0
 constexpr uint32_t kSlotOne = 1u << 10;   // per-core snapshot 1.0
 
 constexpr uint32_t kMaxOpps = 64u;
+constexpr uint32_t kRateLimitMs = 4u;
 
 struct OppLevel {
   uint32_t perfVal;
@@ -27,7 +28,6 @@ struct OppLevel {
 struct OppTable {
   OppLevel levels[kMaxOpps];
   uint32_t count;
-  uint32_t rateLimitUs;
 };
 
 inline uint32_t slowestAtLeast(const OppTable &dom, uint32_t khz) {
@@ -47,25 +47,28 @@ inline uint32_t fastestAtMost(const OppTable &dom, uint32_t khz) {
   return best;
 }
 
-// Interactive burst activity floor (~1.69 GHz), decaying with halfLife/4 back to idle minimum
+// Interactive burst activity floor (~1.48 GHz), decaying with halfLife/4 back to idle minimum
 // and strictly subordinate to thermalCapKhz.
-constexpr uint32_t kInteractiveFloorKhz = 1689600u;
+constexpr uint32_t kInteractiveFloorKhz = 1480000u;
 constexpr uint32_t kInteractiveThreshold = 512u;
 constexpr uint32_t kInteractiveMax = 1024u;
 constexpr uint32_t kHandoffBoost = 384u;
 constexpr uint32_t kRapidWakeBoost = 256u;
 
 // Input boost window (200 ms, renewed on each touch frame) and mode-aware perf/W floors.
-constexpr uint32_t kInputBoostFloorLpmDom0Khz  = 1689600u;
-constexpr uint32_t kInputBoostFloorLpmDom1Khz  = 1536000u;
-constexpr uint32_t kInputBoostFloorBalDom0Khz  = 2400000u;
-constexpr uint32_t kInputBoostFloorBalDom1Khz  = 2438400u;
-constexpr uint32_t kInputBoostFloorPerfDom0Khz = 2800000u;
-constexpr uint32_t kInputBoostFloorPerfDom1Khz = 3000000u;
+constexpr uint32_t kInputBoostFloorLpmDom0Khz  = 1480000u;
+constexpr uint32_t kInputBoostFloorLpmDom1Khz  = 1480000u;
+constexpr uint32_t kInputBoostFloorBalDom0Khz  = 1950000u;
+constexpr uint32_t kInputBoostFloorBalDom1Khz  = 2050000u;
+constexpr uint32_t kInputBoostFloorPerfDom0Khz = 2600000u;
+constexpr uint32_t kInputBoostFloorPerfDom1Khz = 2800000u;
 constexpr uint32_t kInputBoostDurationMs = 200u;
 
-// Low Power Mode ceiling: ~2.4 GHz Oryon perf/W efficiency knee.
-constexpr uint32_t kLowPowerCapKhz = 2400000u;
+// Mode ceilings for passively cooled tablet efficiency.
+constexpr uint32_t kLowPowerCapDom0Khz = 2000000u;
+constexpr uint32_t kLowPowerCapDom1Khz = 2200000u;
+constexpr uint32_t kBalancedCapDom0Khz = 2650000u;
+constexpr uint32_t kBalancedCapDom1Khz = 3050000u;
 
 constexpr uint32_t boostTargetKhz(unsigned domain, uint32_t perfMode, uint32_t maxKhz = 0u) {
   if (perfMode == 0u) {

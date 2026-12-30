@@ -14,20 +14,30 @@ static uint32_t steady(uint32_t low, uint32_t high, int gpu, int cpu, int batter
         const uint32_t value = cap.sample(gpu, cpu, battery, limits);
         assert(low <= value && value <= previous);
     }
-    return cap.level();
+    return cap.effective(limits.mode);
 }
 
 static void thermalTests() {
     const auto balanced = limitsFor(1, false);
-    assert(steady(1, 16, 600, 600, 404, balanced) == 16);
-    assert(steady(1, 16, 600, 600, 405, balanced) == 15);
-    assert(steady(1, 16, 600, 600, 424, balanced) == 15);
-    assert(steady(1, 16, 600, 600, 425, balanced) == 14);
-    assert(steady(1, 16, 600, 600, 445, balanced) == 11);
-    assert(steady(1, 16, 600, 1030, 250, balanced) == 11);
-    assert(steady(1, 16, 960, 600, 250, balanced) == 14);
-    assert(steady(1, 16, 1020, 600, 250, balanced) == 11);
-    assert(steady(1, 18, 600, 600, 405, balanced) == 16);
+    assert(effectiveMode(1, true) == 0 && effectiveMode(3, true) == 3);
+    const auto perf = limitsFor(2, false);
+    const auto saving = limitsFor(0, false);
+    const int temperatures[] = {404, 405, 424, 425, 445};
+    const uint32_t expected[][5] = {{10, 9, 9, 8, 6}, {14, 12, 12, 10, 6},
+                                    {16, 15, 15, 14, 11}, {16, 15, 15, 14, 11}};
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        for (unsigned i = 0; i < 5; ++i) {
+            for (bool unlock : {false, true}) {
+                assert(steady(1, 16, 600, 600, temperatures[i], limitsFor(mode, unlock)) == expected[mode][i]);
+            }
+        }
+    }
+    assert(steady(1, 16, 600, 920, 250, balanced) == 6);
+    assert(steady(1, 16, 760, 600, 250, balanced) == 12);
+    assert(steady(1, 16, 830, 600, 250, balanced) == 10);
+    assert(steady(1, 16, 900, 600, 250, balanced) == 6);
+    assert(steady(1, 16, 700, 600, 250, saving) == 9);
+    assert(steady(1, 18, 600, 600, 405, perf) == 16);
     assert(limitsFor(3, false).hot == limitsFor(2, false).hot);
     assert(limitsFor(3, false).hot < limitsFor(3, true).hot);
 
@@ -45,7 +55,7 @@ static void thermalTests() {
                         ++cases;
                     }
                     previous = hi;
-                    for (int t = 800; t <= 1050; ++t) {
+                    for (int t = 600; t <= 1050; ++t) {
                         const uint32_t cap = steady(lo, hi, t, 600, 250, limits);
                         assert(cap <= previous);
                         previous = cap;
@@ -59,8 +69,12 @@ static void thermalTests() {
 
     // Emergency -> warm -> hot must not raise the cap. Sensor dropout,
     // hysteresis-band samples and sleep interrupt recovery.
+    ThermalCap fallback(1, 16);
+    fallback.sample(760, 760, 250, balanced, false);
+    assert(fallback.reason(1) == CpuHeat);
     ThermalCap cap(1, 16);
-    auto step = [&](int t) { return cap.sample(600, 600, t, balanced); };
+    assert(cap.reason(0) == PowerSave && cap.reason(1) == Balanced && cap.reason(2) == Unrestricted);
+    auto step = [&](int t) { return cap.sample(600, 600, t, perf); };
     assert(step(445) == 14 && step(445) == 12 && step(445) == 11);
     for (int t : {425, 405, 400, 390, 390, 390, 395, 390, 390, 390, -1000})
         assert(step(t) == 11);
@@ -70,6 +84,16 @@ static void thermalTests() {
     assert(step(390) == 12);
     for (int i = 0; i < 10; ++i) step(390);
     assert(cap.level() == 16);
+    cap.sample(760, 600, 250, balanced);
+    assert(cap.reason(1) == GpuHeat && cap.effective(1) == 13);
+    cap.sample(600, 920, 250, balanced);
+    assert(cap.reason(1) == CpuHeat && cap.level() == 11);
+    cap.sample(600, 600, 425, saving);
+    assert(cap.reason(0) == BatteryHeat && cap.level() == 9);
+    cap.sample(600, 600, 405, perf);
+    assert(cap.level() == 9); // switching to performance cannot undo a hot cut
+    cap.sample(600, 600, 390, perf);
+    assert(cap.level() == 9 && cap.reason(2) == Recovering);
 }
 
 static void displayTests() {

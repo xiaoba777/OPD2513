@@ -66,11 +66,28 @@ stage_app "PadMonitor.app" "一加平板3Pro控制台.app" "PadMonitor"
 stage_app "PadAudio.app" "PadAudio.app" "PadAudio"
 stage_app "PadFpsHud.app" "帧率浮窗.app" "PadFpsHud"
 
-# Remove obsolete login-vkbd agent and forced Assistive Control settings so opd2513-osk owns OSK selection.
-/bin/rm -f /Library/LaunchAgents/org.unixnu.opd2513-login-vkbd.plist /private/var/ngpu/bin/opd2513-login-vkbd
-/usr/libexec/PlistBuddy -c "Delete :accessibilitySettings:virtualKeyboardOnOff" /Library/Preferences/com.apple.loginwindow.plist 2>/dev/null || true
-/usr/bin/defaults delete /Library/Preferences/com.apple.universalaccess.loginwindow virtualKeyboardOnOff 2>/dev/null || true
-/usr/bin/defaults delete /var/root/Library/Preferences/com.apple.universalaccess virtualKeyboardOnOff 2>/dev/null || true
+# Migrate only installations with the retired helper and its replacement present.
+# Leave user accessibility choices alone on clean installs and subsequent boots.
+old_agent=/Library/LaunchAgents/org.unixnu.opd2513-login-vkbd.plist
+old_helper=/private/var/ngpu/bin/opd2513-login-vkbd
+if { [ -f "$old_agent" ] || [ -f "$old_helper" ]; } &&
+    [ -x /private/var/ngpu/bin/opd2513-osk ] &&
+    [ -x "/Library/Input Methods/OpdTouchKeyboard.app/Contents/MacOS/OpdTouchKeyboard" ]; then
+    /usr/libexec/PlistBuddy -c "Delete :accessibilitySettings:virtualKeyboardOnOff" /Library/Preferences/com.apple.loginwindow.plist 2>/dev/null || true
+    /usr/bin/defaults delete /Library/Preferences/com.apple.universalaccess.loginwindow virtualKeyboardOnOff 2>/dev/null || true
+    /usr/bin/defaults delete /var/root/Library/Preferences/com.apple.universalaccess virtualKeyboardOnOff 2>/dev/null || true
+    if /usr/bin/id unixnu >/dev/null 2>&1; then
+        /usr/bin/sudo -H -u unixnu /usr/bin/defaults delete com.apple.universalaccess virtualKeyboardOnOff 2>/dev/null || true
+    fi
+    /bin/rm -f "$old_agent" "$old_helper"
+fi
+
+# Default to standard Screen Sharing on this board to avoid software HEVC 4:4:4.
+# Preserve explicit settings, including a user opt-in to high-performance connections.
+sharing=/Library/Preferences/com.apple.ScreenSharingServer
+if ! /usr/bin/plutil -extract hostSettings.preventHighPerformanceConnections raw -o - "$sharing.plist" >/dev/null 2>&1; then
+    /usr/bin/defaults write "$sharing" hostSettings -dict-add preventHighPerformanceConnections -bool true || true
+fi
 
 /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow showInputMenu -bool true || true
 if [ -s /private/etc/kcpassword ]; then
