@@ -45,11 +45,32 @@ static void policyTests() {
     assert(effectiveMode(1, true) == 0 && effectiveMode(2, true) == 2);
     assert(cpuLimits(3, false).hot == cpuLimits(2, false).hot);
     assert(cpuLimits(3, false).hot < cpuLimits(3, true).hot);
-    assert(boostTargetKhz(0, 1) == 1950000 && boostTargetKhz(1, 1) == 2050000);
+    assert(boostTargetKhz(0, 1) == 2250000 && boostTargetKhz(1, 1) == 2500000);
     SchedutilDomain sched = {};
-    sched.rateLimitAbs = kRateLimitMs;
-    sched.lastUpdate = 1;
-    assert(!sched.shouldUpdate(4) && sched.shouldUpdate(5));
+    sched.rateLimitAbs = 1;
+    sched.downRateLimitAbs = 28;
+    sched.lastUpdate = 10;
+    assert(!sched.shouldUpdate(10, true) && sched.shouldUpdate(11, true));
+    assert(!sched.shouldUpdate(20, false) && sched.shouldUpdate(38, false));
+
+    // Verify Tracker::liveKhz escapes the 384 MHz low-frequency trap.
+    {
+        Tracker tr = {};
+        tr.halfLife = 32;
+        tr.base = 1;
+        ThreadLoad t = {};
+        // Start running at 384 MHz (max 3628 MHz) and accumulate ~60% wall util (24 ms / 32 ms half-life -> ~41%..~60%).
+        tr.contextSwitch(0, 100, nullptr, &t, 384000, 3628000, true, 0);
+        const uint32_t reqMid = tr.liveKhz(0, 128, 384000, 3628000);
+        assert(reqMid > 1000000u);
+        // High busy (>= 78%) requests maxKhz even while curKhz is 384 MHz.
+        const uint32_t reqHigh = tr.liveKhz(0, 220, 384000, 3628000);
+        assert(reqHigh == 3628000u);
+        // Idle core decays toward 0.
+        tr.contextSwitch(0, 220, &t, nullptr, 384000, 3628000, true, 0);
+        const uint32_t reqIdle = tr.liveKhz(0, 1220, 384000, 3628000);
+        assert(reqIdle == 0u);
+    }
     // Simulated 100 MHz spacing exercises down-rounding independently of hardware tables.
     OppTable dom = {};
     for (unsigned i = 0; i < 40; ++i) dom.levels[dom.count++] = {i, (i + 1) * 100000, 20};
@@ -58,7 +79,7 @@ static void policyTests() {
         CpuCaps caps = {};
         caps.init(dom, d, 39);
         assert(caps.effective(39, 0, false, false) == (d ? 21u : 19u));
-        assert(caps.effective(39, 1, false, false) == (d ? 29u : 25u));
+        assert(caps.effective(39, 1, false, false) == (d ? 36u : 30u));
         assert(caps.effective(39, 1, true, false) == 21u);
         assert(caps.effective(39, 1, false, true) == 20u);
         assert(caps.effective(39, 0, false, true) == 15u);

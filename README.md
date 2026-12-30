@@ -8,27 +8,29 @@
 
 ## 简体中文
 
-### 日用调频 V2
+### 日用调频 V3 与 Metal 启动诊断
 
-这个分支基于 [opd2513-unixnu-build 的 9e96539](https://github.com/xiaoba777/opd2513-unixnu-build/commit/9e965397638472ecef25e56156c2ad26e908186c)，选择性移植了 [cbebe87](https://github.com/xiaoba777/opd2513-unixnu-build/commit/cbebe87d867dcda7d7347666ca1dcdcbf2c0162a) 和 [fa0711e](https://github.com/xiaoba777/opd2513-unixnu-build/commit/fa0711e4d2dd6f0e9221381f58c548a39f3c4cdf) 的调频及运行时改动。历史启动日志对应早期构建。新版调频策略已通过主机模拟，仍需 OPD2513 真机验证。
+本版选取了[原库 8e9b992](https://github.com/xiaoba777/opd2513-unixnu-build/commit/8e9b992d96b4d90f294af5630f06566ebeac851d) 的 VM16K、Adreno、CPU 调频和内屏触控改动。主机测试已通过，冷启动、帧率和功耗仍待 OPD2513 实测。
 
+- **Metal** 支持 16 KiB 逻辑页与 4 KiB 硬件页组合。IOAccelerator 尚未就绪时有限等待，启动结果可在 `/private/var/log/opd2513-stage.log` 中查找 `metal-boot`。
+- **帧率浮窗** 优先使用应用提供的有效帧率，其次读取内屏已确认的翻页计数。旧内核仍可使用 IOMFB 交换记录。浮窗标注了数字来源。
 - **刷新率**随用户设置保留。切换性能模式、插拔电源都不会强制改为 144 Hz。启动保持原有面板时序。首次打开 PadMonitor 时，若内屏为 120 Hz 主屏且没有保存的模式或刷新率，控制台会尝试设置为 90 Hz。
-- **日用上限**在默认启动配置下，均衡档的 GPU 上限为 826 MHz，省电档为 539 MHz，性能和极致档为 967 MHz。CPU 按 SCMI 频点表选择档位，均衡档 M/P 核上限为 2.65/3.05 GHz，省电档为 2.0/2.2 GHz。
+- **日用上限**在默认启动配置下，均衡档的 GPU 上限为 967 MHz，省电档为 539 MHz，性能和极致档为 967 MHz。CPU 按 SCMI 频点表选择档位，均衡档 M/P 核上限为 3.10/3.70 GHz，省电档为 2.0/2.2 GHz。
 - **调频**使用内屏实际刷新率、DPU 显示确认、等待 GPU 完成的时间和忙碌计数器。PadMonitor 可查看当前频率、允许上限和内屏刷新率，诊断快照包含限频原因和温控时长。切换性能模式会恢复温控保护，极致模式也不会自动解锁。
-- **本地测试**运行 `bash scripts/test-gpu-policy.sh`。Linux 和 macOS 均可运行 CPU/GPU 策略测试和运行时脚本语法检查，macOS 还会编译并链接 PadMonitor。GitHub Actions 的 `GPU policy and PadMonitor` 无需固件密钥。
+- **本地测试**运行 `bash scripts/test-gpu-policy.sh`。Linux 和 macOS 均可运行 CPU/GPU 策略测试和运行时脚本语法检查，macOS 还会模拟调频循环并编译链接 PadMonitor 和 PadFpsHud。GitHub Actions 的 `GPU policy and PadMonitor` 无需固件密钥。
 - **完整镜像**使用手动工作流 `Build OPD2513 16G+512G`，NativeMetal 默认开启。新仓库须单独配置只读固件密钥 `FIRMWARE_DEPLOY_KEY`，并核对设备的 `UNIXNU_UNIQUE_CHIP_ID`。不要把固件或密钥提交到源码仓库。
 
 [调频策略、回归方法和实机验收清单](docs/gpu-daily.md)
 
 
-**一加平板 3 Pro（OnePlus Pad 3 Pro，`OPD2513` / `OP6547L1`）** 的纯源码 UniXNU Format 2 设备仓库，硬件平台为高通 **SM8850P（第五代骁龙 8 至尊版 / Snapdragon 8 Elite Gen 5）**、16 GB LPDDR5X 内存（配合 `uefi-iceland` 完整内存映射与 `vm16k` 补丁，macOS 可用约 `15 GiB`）、13.2 英寸 3392×2400 **60 / 90 / 120 / 144 Hz** 双 DSI 屏幕、UFS 4.1 与 Adreno 840 GPU，目标系统为 **macOS 27.3（`26C5035r`，`arm64e`）**。
+**一加平板 3 Pro（OnePlus Pad 3 Pro，`OPD2513` / `OP6547L1`）** 的纯源码 UniXNU Format 2 设备仓库，硬件平台为高通 **SM8850P（第五代骁龙 8 至尊版 / Snapdragon 8 Elite Gen 5）**、16 GB LPDDR5X 内存（配合 `uefi-iceland` 内存映射与 `vm16k` 补丁）、13.2 英寸 3392×2400 **60 / 90 / 120 / 144 Hz** 双 DSI 屏幕、UFS 4.1 与 Adreno 840 GPU，目标系统为 **macOS 27.3（`26C5035r`，`arm64e`）**。
 
 > **严格零二进制规范**：本仓库**仅包含源码、设备树、内核补丁、ABI 元数据 JSON、构建脚本、配套工具源码与纯文本启动日志**。任何闭源固件（`.bin`/`.fw`/`.mbn`/`.tlv`/`.img`）、IPSW/DMG/AEA 镜像、kernelcache、Mach-O/ELF 二进制或编译产物均**不会**进入 Git 工作区或提交历史。
 
 ### 硬件基线（`OPD2513` / `OP6547L1`）
 
 - **处理器与安全特性**：高通 `SM8850P`（Snapdragon 8 Elite Gen 5），8 核 Oryon V3（6×M `0x512f0021` + 2×P `0x513f0021`），硬件仅实现 4 KiB 页粒度（通过 `iceland-vm16k.patch` 适配 16 KiB 虚拟内存视图），支持 EL0/EL1 `APA3=5`（QARMA3 + `FEAT_FPAC`）与 `GPA3=1`
-- **内存**：16 GB LPDDR5X（低段 + `High_RAM_Low1/Low2/High_RAM` 完整区间，macOS 可用约 `15 GiB`）
+- **内存**：16 GB LPDDR5X（低段 + `High_RAM_Low1/Low2/High_RAM` 完整区间，实际内存以当前镜像的 `sysctl hw.memsize` 为准）
 - **存储**：UFS 4.1（`ufshc@1d84000` / `ufsphy_mem@1d80000`，SMMU SID `0x60`），4096 B 扇区，独立 300.000 GiB `sda20`（`unixnu`）双系统分区
 - **显卡（GPU）**：Adreno 840（`chip_id 0x44050a31`，`gen8_2_1`，18 MiB GMEM，6 CCU，3 Slice，`kgsl-3d0@3d00000`）
 - **显示、外接 DP 与背光**：DPU 13.0（`9800000.qcom,mdss_mdp`），`XN251_P_D_A0024_vid` 3392×2400 @ **60 / 90 / 120 / 144 Hz**（4 层硬件合成 + UBWC 6.0 直扫），USB-C DisplayPort 外接输出，双路 `KTZ8869` I2C 背光芯片
@@ -40,9 +42,9 @@
 
 ### 目前已实现与最新改动
 
-- **内存与 XNU 12377 补丁（`series` 共 18 个激活补丁）**
-  - 新增 `iceland-vm16k.patch`（配合 `uefi-iceland` 完整 16 GB 内存映射与 `ICELAND_VM16K=1`），将 macOS 可用内存提升至约 `15 GiB`。
-  - 新增 `iceland-ccidx-cache-info.patch`（CCIDX 缓存信息）、`iceland-edge-prefer-p-cluster.patch`（交互调度优先 P 核）、`iceland-armv8-crypto-ext.patch`（ARMv8 加密扩展）。
+- **内存与 XNU 12377 补丁（`series` 共 14 个激活补丁）**
+  - 启用 `iceland-vm16k.patch` 和 `ICELAND_VM16K=1`，配合 `uefi-iceland` 内存映射，在 4 KiB 硬件翻译粒度上提供 16 KiB 逻辑页。
+  - 当前板级补丁列表未启用独立的 CCIDX、P 核优先和 ARMv8 加密扩展补丁。
   - 保留原有 4K 39-bit VA、EL1 5 组 PAC、`arm64e` PTMF WorkLoop、Block Descriptor PAC、动态 `unixnu` GPT、Slot B 切回 Android、平台休眠、低电量模式、关机 watchdog 修复及 `rawdump` 持久日志。
 - **显示、4 层硬件合成与多档动态刷新率（DFPS）**
   - `IcelandDpuDirect.cpp` 与 `NativeLegacyDisplay.cpp` 补齐 DPU 13.0 **4 层硬件合成**与 UBWC 6.0 零拷贝直扫，支持 **60 / 90 / 120 / 144 Hz** 实时动态刷新率切换，可通过 `IcelandBacklight.cpp`（`dpu-dfps-set`）及平板控制台直接调节。
@@ -87,7 +89,7 @@
 | 子系统 | 状态 | 核心进展 |
 | --- | --- | --- |
 | 存储 | `device-verified` | SM8850P UFS 4.1，300 GiB `sda20 unixnu` 动态 GPT、持久 APFS 数据卷、Slot B 回切 |
-| 内存与内核 | `device-verified` | 16 GB 完整内存映射 + `iceland-vm16k.patch`（约 `15 GiB` 可用）、18 个 XNU 12377 补丁 |
+| 内存与内核 | `pending` | 16 KiB 逻辑页已在早期设备镜像观察到，当前 14 个板级补丁的组合待验证 |
 | 显卡（GPU） | `device-verified` | Adreno 840 内核驱动 + 纯 `UniXNU/NativeMetal`（`AGXAccelerator`）、DCVS 与温控曲线 |
 | 显示与外接 | `device-verified` | 3392×2400 DPU 13.0 **4 层硬件合成 + UBWC 6.0 直扫** + **60/90/120/144 Hz DFPS** + 双 `KTZ8869` 背光 + USB-C DP |
 | 输入与 USB | `device-verified` | `NT36536` 120 Hz 触控 + `MTCompactV7` 触控板 + DWC3 `AppleUSBXDCI`/`AppleUSBXHCI` |
@@ -106,7 +108,7 @@
 | `feeds.toml` | SoC 源定义（`sm8850` 指向本地 `../UniXNU-sm8850-common`） |
 | `configs/iceland_macos_defconfig` | 面向 `macos-27.3-26C5035r` 的内核默认配置（含 `ICELAND_VM16K=1`） |
 | `dts/iceland.dts` | OPD2513 16 GB 内存分段、保留内存与外设设备树 |
-| `patches/xnu-12377/` | 板级 XNU 12377 补丁（`series` 激活 18 个） |
+| `patches/xnu-12377/` | 板级 XNU 12377 补丁（`series` 激活 14 个） |
 | `scripts/` | 便携式 UniXNU 归档构建封装脚本（`build-iceland-*.py`） |
 | `package/` | 板级内核驱动（`acm/`、`adreno840/`、`audio/`、`bluetooth/`、`camera/`、`common/`、`dp/`、`power/`、`touch/`、`usb/`、`video/`、`wifi/`）与 ABI 元数据 |
 | `tools/` | 平板端 macOS 配套工具纯源码（`PadMonitor`、`PadAudio`、`PadFpsHud`、`PadSwitchAndroid`） |
@@ -181,16 +183,16 @@ bash tools/PadAudio/build.sh
 
 ## English
 
-The daily V2 profile incorporates selected changes from upstream `cbebe87` and `fa0711e`. Balanced and PowerSave cap the GPU at 826 and 539 MHz by default. Performance and Extreme retain the configured maximum of 967 MHz. Run `bash scripts/test-gpu-policy.sh` for host checks. Hardware validation is pending.
+The V3 profile incorporates selected changes from upstream `8e9b992`. Balanced, Performance and Extreme allow up to 967 MHz by default. PowerSave caps the GPU at 539 MHz. The driver records Metal startup results and reports internal display flips to PadFpsHud. Run `bash scripts/test-gpu-policy.sh` for host checks. Hardware validation is pending.
 
-Source-only UniXNU Format 2 device repository for **OnePlus Pad 3 Pro** (`OPD2513` / `OP6547L1`, Qualcomm **SM8850P / Snapdragon 8 Elite Gen 5**, 16 GB LPDDR5X RAM with ~`15 GiB` usable in macOS via `uefi-iceland` full memory map and `vm16k`, 3392×2400 **60 / 90 / 120 / 144 Hz** dual-DSI panel, UFS 4.1, Adreno 840), targeting **macOS 27.3 (`26C5035r`, `arm64e`)**.
+Source-only UniXNU Format 2 device repository for **OnePlus Pad 3 Pro** (`OPD2513` / `OP6547L1`, Qualcomm **SM8850P / Snapdragon 8 Elite Gen 5**, 16 GB LPDDR5X RAM with `uefi-iceland` and `vm16k`, 3392×2400 **60 / 90 / 120 / 144 Hz** dual-DSI panel, UFS 4.1, Adreno 840), targeting **macOS 27.3 (`26C5035r`, `arm64e`)**.
 
 > **Zero-Binaries Policy**: This repository contains **source code, device trees, kernel patches, ABI metadata JSON, build scripts, companion tool sources, and plain-text logs only**. No proprietary firmware blobs (`.bin`/`.fw`/`.mbn`/`.tlv`/`.img`), IPSW/DMG/AEA files, kernelcaches, Mach-O/ELF binaries, or compiled archives are stored in Git or Git history.
 
 ### Hardware Baseline (`OPD2513` / `OP6547L1`)
 
 - **SoC & Security**: Qualcomm `SM8850P` (Snapdragon 8 Elite Gen 5), 8-core Oryon V3 (6×M `0x512f0021` + 2×P `0x513f0021`), 4 KiB HW page granule with 16 KiB VM view (`iceland-vm16k.patch`), EL0/EL1 `APA3=5` (QARMA3 + `FEAT_FPAC`), `GPA3=1`
-- **Memory**: 16 GB LPDDR5X (full `High_RAM_Low1/Low2/High_RAM` mapping via `uefi-iceland`, ~`15 GiB` usable in macOS)
+- **Memory**: 16 GB LPDDR5X (full `High_RAM_Low1/Low2/High_RAM` mapping via `uefi-iceland`, check `sysctl hw.memsize` on the running image)
 - **Storage**: UFS 4.1 (`ufshc@1d84000`, SMMU SID `0x60`), 4096 B sectors, dedicated 300.000 GiB `sda20` (`unixnu`) dual-boot partition
 - **GPU**: Adreno 840 (`chip_id 0x44050a31`, `gen8_2_1`, 18 MiB GMEM, 6 CCU, 3 Slice) + pure `UniXNU/NativeMetal` (`AGXAccelerator`)
 - **Display, External DP & Backlight**: DPU 13.0 (`XN251_P_D_A0024_vid`, 3392×2400 @ **60 / 90 / 120 / 144 Hz**, 4-layer HW composition + UBWC 6.0 direct scanout), USB-C DisplayPort, dual `KTZ8869` I2C backlight
@@ -198,7 +200,7 @@ Source-only UniXNU Format 2 device repository for **OnePlus Pad 3 Pro** (`OPD251
 
 ### Implemented & Recent Updates
 
-- **Memory & XNU 12377 Patches (18 active in `series`)**: Added `iceland-vm16k.patch` (`ICELAND_VM16K=1`, ~`15 GiB` usable with `uefi-iceland`), `iceland-ccidx-cache-info.patch`, `iceland-edge-prefer-p-cluster.patch`, and `iceland-armv8-crypto-ext.patch` alongside the existing 4K 39-bit VA, PAC, dynamic `unixnu` GPT, Slot B switch, sleep, and shutdown patches.
+- **Memory & XNU 12377 Patches**. The device series enables 14 patches, including `iceland-vm16k.patch` for 16 KiB logical pages on a 4 KiB translation granule.
 - **Display & DFPS**: Added DPU 13.0 **4-layer hardware composition**, UBWC 6.0 direct scanout, and live **60 / 90 / 120 / 144 Hz** DFPS switching (`dpu-dfps-set` in `IcelandBacklight.cpp`), plus USB-C DisplayPort and dual `KTZ8869` backlight.
 - **CPU/GPU DVFS, Thermal & Power**: Reworked CPU/GPU DVFS and thermal curves (`IcelandCpuFreqProbe.cpp`, `IcelandGpuPower.cpp`) with **4 performance modes** (`perf-mode`) and **thermal unlock** (`thermal-unlock`); fixed boot and wake-from-sleep power spikes; exposed `PerfMode`, `ThermalUnlock`, `PsciIdleTotal`, `PsciIdleFails`, `SleepPsciEntries`, and `SleepPsciDepth` telemetry in `IcelandBatteryProbe.cpp`.
 - **Companion Tools (`tools/`)**: Added pure source for `PadMonitor` (control panel for perf modes, thermal unlock, 60/90/120/144 Hz DFPS, live telemetry, and audio EQ), `PadAudio` (CoreAudio EQ plugin), `PadFpsHud` (FPS overlay), and `PadSwitchAndroid` (one-click reboot to Android Slot B).

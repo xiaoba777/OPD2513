@@ -4,7 +4,7 @@
 // CPU demand tracker for an SCMI performance domain using Linux PELT (kernel/sched/pelt.c):
 //   - 32 ms half-life geometric decay traveling with each thread via sched_perfcontrol state.
 //   - Decaying per-CPU runqueue busy utilisation preserving rapid WindowServer/Metal handoffs.
-//   - Decaying ~1.48 GHz interactive activity floor cleared on >=2 ms idle and released when core idles.
+//   - Decaying 1.75 GHz interactive activity floor released when the core idles.
 //   - Mode-aware touch/input boost floors strictly subordinate to thermalCapKhz.
 #pragma once
 #include <stdint.h>
@@ -17,7 +17,9 @@ constexpr uint32_t kUtilOne = 1u << 20;   // thread utilisation 1.0
 constexpr uint32_t kSlotOne = 1u << 10;   // per-core snapshot 1.0
 
 constexpr uint32_t kMaxOpps = 64u;
-constexpr uint32_t kRateLimitMs = 4u;
+constexpr uint32_t kUpRateLimitMs = 1u;
+constexpr uint32_t kDownRateLimitBalMs = 28u;
+constexpr uint32_t kDownRateLimitLpmMs = 12u;
 
 struct OppLevel {
   uint32_t perfVal;
@@ -47,28 +49,28 @@ inline uint32_t fastestAtMost(const OppTable &dom, uint32_t khz) {
   return best;
 }
 
-// Interactive burst activity floor (~1.48 GHz), decaying with halfLife/4 back to idle minimum
+// Interactive burst activity floor (1.75 GHz), decaying with halfLife/4 back to idle minimum
 // and strictly subordinate to thermalCapKhz.
-constexpr uint32_t kInteractiveFloorKhz = 1480000u;
+constexpr uint32_t kInteractiveFloorKhz = 1750000u;
 constexpr uint32_t kInteractiveThreshold = 512u;
 constexpr uint32_t kInteractiveMax = 1024u;
 constexpr uint32_t kHandoffBoost = 384u;
 constexpr uint32_t kRapidWakeBoost = 256u;
 
-// Input boost window (200 ms, renewed on each touch frame) and mode-aware perf/W floors.
+// Input boost window (450 ms, renewed on each touch frame) and mode-aware perf/W floors.
 constexpr uint32_t kInputBoostFloorLpmDom0Khz  = 1480000u;
 constexpr uint32_t kInputBoostFloorLpmDom1Khz  = 1480000u;
-constexpr uint32_t kInputBoostFloorBalDom0Khz  = 1950000u;
-constexpr uint32_t kInputBoostFloorBalDom1Khz  = 2050000u;
+constexpr uint32_t kInputBoostFloorBalDom0Khz  = 2250000u;
+constexpr uint32_t kInputBoostFloorBalDom1Khz  = 2500000u;
 constexpr uint32_t kInputBoostFloorPerfDom0Khz = 2600000u;
 constexpr uint32_t kInputBoostFloorPerfDom1Khz = 2800000u;
-constexpr uint32_t kInputBoostDurationMs = 200u;
+constexpr uint32_t kInputBoostDurationMs = 450u;
 
 // Mode ceilings for passively cooled tablet efficiency.
 constexpr uint32_t kLowPowerCapDom0Khz = 2000000u;
 constexpr uint32_t kLowPowerCapDom1Khz = 2200000u;
-constexpr uint32_t kBalancedCapDom0Khz = 2650000u;
-constexpr uint32_t kBalancedCapDom1Khz = 3050000u;
+constexpr uint32_t kBalancedCapDom0Khz = 3100000u;
+constexpr uint32_t kBalancedCapDom1Khz = 3700000u;
 
 constexpr uint32_t boostTargetKhz(unsigned domain, uint32_t perfMode, uint32_t maxKhz = 0u) {
   if (perfMode == 0u) {
@@ -152,8 +154,10 @@ struct CoreLoad {
   bool rqRunning;
 };
 
-constexpr unsigned kTargetPermille = 800u;
-constexpr unsigned kBoostPermille = 900u;
+constexpr unsigned kTargetPermille = 650u;
+constexpr unsigned kBoostPermille = 780u;
+constexpr uint32_t kMinScaleCurKhz = 1200000u;
+constexpr unsigned kMinScaleWallPermille = 250u;
 
 class Tracker {
  public:
@@ -227,7 +231,7 @@ class Tracker {
     const uint64_t bStamp = base + (prevBurstSlot >> 12);
     uint32_t burst = uint32_t(prevBurstSlot & 2047u);
     if (!off && on && halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
-        (now - core.lastIdleStamp) >= (halfLife >> 4)) {
+        (now - core.lastIdleStamp) >= (halfLife >> 2)) {
       burst = 0;
     } else if (halfLife && now > bStamp) {
       burst = fade(burst, remains(now - bStamp, halfLife >> 2));
@@ -236,7 +240,7 @@ class Tracker {
       if (off) {
         burst += kHandoffBoost;
       } else if (halfLife && core.lastIdleStamp && now >= core.lastIdleStamp &&
-                 (now - core.lastIdleStamp) < (halfLife >> 5)) {
+                 (now - core.lastIdleStamp) < (halfLife >> 3)) {
         burst += kRapidWakeBoost;
       }
     }
@@ -301,7 +305,10 @@ class Tracker {
     const uint32_t wall = ((slot >> 11) & 1u) ? grow(wUtil0, kSlotOne, wf) : fade(wUtil0, wf);
     if (wall * 1000u >= kBoostPermille * kSlotOne) return maxKhz;
 
-    const uint32_t effCur = curKhz ? curKhz : maxKhz;
+    uint32_t effCur = curKhz ? curKhz : maxKhz;
+    if (wall * 1000u >= kMinScaleWallPermille * kSlotOne && effCur < kMinScaleCurKhz) {
+      effCur = kMinScaleCurKhz < maxKhz ? kMinScaleCurKhz : maxKhz;
+    }
     const uint32_t wallKhz = uint32_t(uint64_t(effCur) * wall * 1000u / (uint64_t(kTargetPermille) * kSlotOne));
 
     const uint64_t fStamp = base + (fiSlot >> 12);
@@ -310,7 +317,7 @@ class Tracker {
     uint32_t fi = 0;
     if ((fiSlot >> 11) & 1u) {
       const uint32_t scaleSlot =
-          curKhz ? (curKhz >= maxKhz ? kSlotOne : uint32_t(uint64_t(kSlotOne) * curKhz / maxKhz)) : kSlotOne;
+          effCur >= maxKhz ? kSlotOne : uint32_t(uint64_t(kSlotOne) * effCur / maxKhz);
       const uint32_t moved = moveToward(fUtil0, scaleSlot, ff);
       fi = moved > fUtil0 ? moved : fUtil0;
     } else {
@@ -364,13 +371,16 @@ enum class FastRequest { Demand, RiseOnly, Clamp };
 
 struct SchedutilDomain {
   uint64_t rateLimitAbs = 0;
+  uint64_t downRateLimitAbs = 0;
   uint64_t lastUpdate = 0;
   uint32_t nextLevel = 0;
   uint32_t maxLevel = 0;
 
-  bool shouldUpdate(uint64_t now) const {
+  bool shouldUpdate(uint64_t now, bool rising = true) const {
     const uint64_t prev = __atomic_load_n(&lastUpdate, __ATOMIC_ACQUIRE);
-    return !prev || (now >= prev && now - prev >= rateLimitAbs);
+    const uint64_t downLimit = rising ? 0 : __atomic_load_n(&downRateLimitAbs, __ATOMIC_ACQUIRE);
+    const uint64_t limit = downLimit ? downLimit : rateLimitAbs;
+    return !prev || (now >= prev && now - prev >= limit);
   }
 
   uint32_t clampLevel(uint32_t target) const {

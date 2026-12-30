@@ -313,7 +313,10 @@ void touchWorker(void *arg, wait_result_t) {
     unsigned rotMode = 1u;  // Default: Android ROTATION_90 (90 deg CCW -> 3392x2400 landscape, USB-C right)
     unsigned flipMask = 0u;
     unsigned noiseFilterOn = 1u; // Charging common-mode anti-noise filter (default ON; icetouch_noise=0 disables)
-    unsigned moveMinMs = 8u;     // Min interval between continuous MOVE HID reports (8 ms = ~120 Hz 1:1 with DPU; 0 disables)
+    unsigned moveMinMs = 4u;     // Min interval between continuous MOVE HID reports (4 ms -> 3.5 ms gate).
+                                 // IOSleep(3) sleeps ~4.8 ms on XNU with timer coalescing (~208 Hz), so 4 ms
+                                 // guarantees >= 1 fresh report per 8.33 ms 120 Hz VSync with zero skipped
+                                 // polls while keeping sub-pixel (<= 0.2 px) stationary deduplication intact.
     (void)PE_parse_boot_argn("touch-rot", &rotMode, sizeof rotMode);
     (void)PE_parse_boot_argn("touch-flip", &flipMask, sizeof flipMask);
     (void)PE_parse_boot_argn("icetouch_noise", &noiseFilterOn, sizeof noiseFilterOn);
@@ -448,12 +451,11 @@ void touchWorker(void *arg, wait_result_t) {
                 }
                 cnt = 0u;
             } else if (cnt > 0u || prevCount > 0u) {
-                if (cnt > 0u && &iceland_input_boost) iceland_input_boost(260u);
                 const uint64_t nowUs = touchNowUs();
                 // Always emit down / up / finger-count transitions immediately (0 ms delay).
                 // For continuous MOVE frames, deduplicate identical sub-pixel coordinates (<= 0.2 px)
-                // and pace to 1 report per 120 Hz display frame (default 8 ms) so macOS 27.3
-                // BKHIDDirectTouchEventProcessor / Gestures.framework never starves WindowServer.
+                // and only renew boost on accepted motion. A stationary finger
+                // must not keep the CPU and GPU elevated indefinitely.
                 bool shouldPub = (cnt != prevCount);
                 if (!shouldPub && cnt > 0u) {
                     const unsigned ncmp = (cnt <= NVT_MAX_FINGERS) ? cnt : NVT_MAX_FINGERS;
@@ -474,6 +476,7 @@ void touchWorker(void *arg, wait_result_t) {
                     }
                 }
                 if (shouldPub) {
+                    if (cnt > 0u && &iceland_input_boost) iceland_input_boost(450u);
                     uint32_t hx = 0, hy = 0;
                     publishFingers(fingers, cnt, rotMode, flipMask, &hx, &hy);
                     lastPubUs = nowUs;
@@ -491,7 +494,7 @@ void touchWorker(void *arg, wait_result_t) {
                                               wakeEvents, cnt,
                                               fingers[0].x, fingers[0].y, hx, hy,
                                               native_touch_hid_reports, hidRc);
-                        } else if (totalEvents < 12u || cnt != prevCount) {
+                        } else if (totalEvents < 12u) {
                             iceland_power_log("iceland-touch: event #%u fingers=%u raw=(%u,%u) hid=(%u,%u)\n",
                                               ++totalEvents, cnt,
                                               cnt ? fingers[0].x : 0u, cnt ? fingers[0].y : 0u, hx, hy);
@@ -521,9 +524,10 @@ void touchWorker(void *arg, wait_result_t) {
         } else if (idlePolls < 450u) {
             ++idlePolls;
         }
-        // Poll at 4 ms while touching (pairs cleanly with 7.5 ms MOVE gate -> steady ~120 Hz unique reports
-        // and <= 4 ms lift/tap latency), 5 ms for ~2 s post-lift, and 25 ms in deep idle.
-        IOSleep(cnt > 0u ? 4u : (idlePolls >= 400u ? 25u : 5u));
+        // Poll at 3 ms while touching (~4.8 ms actual on XNU with timer coalescing -> pairs with
+        // 3.5 ms MOVE gate for >= 1 fresh report per 8.33 ms 120 Hz VSync and low lift/tap latency),
+        // 5 ms for ~2 s post-lift, and 25 ms in deep idle.
+        IOSleep(cnt > 0u ? 3u : (idlePolls >= 400u ? 25u : 5u));
     }
 }
 }  // namespace
